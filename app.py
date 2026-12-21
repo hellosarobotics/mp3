@@ -1,0 +1,855 @@
+#!/usr/bin/env python3
+"""
+Riproduttore MP3 via QR code, con area di gestione.
+
+Pubblico:
+  /p/<nome>             pagina player per <nome>.mp3   (è l'URL contenuto nel QR)
+  /a/<nome>.mp3         audio in streaming (con Range, necessario per iPhone/Safari)
+  /health               "ok"
+
+Gestione (protetta da password):
+  /admin                elenco audio, caricamento, ascolto, QR, eliminazione
+  /admin/print/<nome>   pagina di stampa del QR
+  /admin/qr/<nome>.svg  QR in SVG
+
+Dipendenze: libreria standard + "qrcode" (pura Python) per generare i QR.
+
+Configurazione (variabili d'ambiente, l'installer le scrive in /etc/mp3player.env):
+  MP3_DIR              cartella degli mp3          (default ./audio)
+  HOST, PORT           ascolto                     (default 127.0.0.1:8090)
+  SITE_NAME            nome mostrato               (default SA Robotics)
+  PUBLIC_URL           es. https://mp3.sa-robotics.com (usato nei QR)
+  ADMIN_PASSWORD_HASH  generato con:  python3 app.py --hash-password
+  SECRET_KEY           chiave casuale per i cookie di sessione
+  MAX_UPLOAD_MB        dimensione massima mp3      (default 100)
+  SESSION_HOURS        durata login                (default 12)
+"""
+
+import hashlib
+import hmac
+import html
+import json
+import os
+import re
+import secrets
+import sys
+import threading
+import time
+import unicodedata
+from http import HTTPStatus
+from http.cookies import SimpleCookie
+from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
+from urllib.parse import parse_qs, quote, unquote, urlsplit
+
+try:
+    import qrcode
+    import qrcode.image.svg
+except ImportError:  # il player funziona anche senza; mancano solo i QR
+    qrcode = None
+
+BASE_DIR = os.path.dirname(os.path.abspath(__file__))
+MP3_DIR = os.path.abspath(os.environ.get("MP3_DIR", os.path.join(BASE_DIR, "audio")))
+HOST = os.environ.get("HOST", "127.0.0.1")
+PORT = int(os.environ.get("PORT", "8090"))
+SITE_NAME = os.environ.get("SITE_NAME", "SA Robotics")
+PUBLIC_URL = os.environ.get("PUBLIC_URL", "").rstrip("/")
+ADMIN_PASSWORD_HASH = os.environ.get("ADMIN_PASSWORD_HASH", "")
+SECRET_KEY = os.environ.get("SECRET_KEY") or secrets.token_hex(32)
+MAX_UPLOAD = int(os.environ.get("MAX_UPLOAD_MB", "100")) * 1024 * 1024
+SESSION_SECONDS = int(os.environ.get("SESSION_HOURS", "12")) * 3600
+
+NAME_RE = re.compile(r"^[A-Za-z0-9][A-Za-z0-9._-]{0,120}$")
+CHUNK = 64 * 1024
+COOKIE = "mp3s"
+
+# Protezione dai tentativi di login ripetuti: max 5 errori in 15 minuti per IP
+LOGIN_FAILS = {}
+LOGIN_LOCK = threading.Lock()
+MAX_FAILS, FAIL_WINDOW = 5, 15 * 60
+
+
+# ---------------------------------------------------------------------------
+# Utilità
+# ---------------------------------------------------------------------------
+
+def render(tpl, **kw):
+    for k, v in kw.items():
+        tpl = tpl.replace("{{" + k + "}}", str(v))
+    return tpl
+
+
+def mp3_path(name):
+    """Percorso sicuro di <MP3_DIR>/<name>.mp3 se esiste, altrimenti None."""
+    if not NAME_RE.match(name) or ".." in name:
+        return None
+    path = os.path.join(MP3_DIR, name + ".mp3")
+    if os.path.dirname(os.path.abspath(path)) != MP3_DIR or not os.path.isfile(path):
+        return None
+    return path
+
+
+def slugify(text):
+    text = unicodedata.normalize("NFKD", text).encode("ascii", "ignore").decode()
+    text = re.sub(r"\.mp3$", "", text.strip().lower())
+    return re.sub(r"[^a-z0-9]+", "-", text).strip("-")[:80]
+
+
+def pretty_title(name):
+    return name.replace("_", " ").replace("-", " ").strip()
+
+
+def list_audio():
+    items = []
+    for f in os.listdir(MP3_DIR):
+        if f.endswith(".mp3") and NAME_RE.match(f[:-4]):
+            st = os.stat(os.path.join(MP3_DIR, f))
+            items.append((f[:-4], st.st_size, st.st_mtime))
+    return sorted(items, key=lambda x: x[2], reverse=True)
+
+
+def fmt_size(n):
+    if n < 1024:
+        return "%d B" % n
+    if n < 1024 * 1024:
+        return "%.0f KB" % (n / 1024)
+    return "%.1f MB" % (n / 1024 / 1024)
+
+
+def looks_like_mp3(head):
+    return head[:3] == b"ID3" or (len(head) > 1 and head[0] == 0xFF and (head[1] & 0xE0) == 0xE0)
+
+
+def hash_password(pw):
+    salt = secrets.token_hex(16)
+    dk = hashlib.pbkdf2_hmac("sha256", pw.encode(), bytes.fromhex(salt), 200000).hex()
+    return "pbkdf2:%s:%s" % (salt, dk)
+
+
+def check_password(pw):
+    try:
+        algo, salt, dk = ADMIN_PASSWORD_HASH.split(":")
+        assert algo == "pbkdf2"
+    except (ValueError, AssertionError):
+        return False
+    test = hashlib.pbkdf2_hmac("sha256", pw.encode(), bytes.fromhex(salt), 200000).hex()
+    return hmac.compare_digest(test, dk)
+
+
+def _sign(value):
+    # La chiave include l'hash della password: cambiarla invalida tutte le sessioni
+    key = (SECRET_KEY + ADMIN_PASSWORD_HASH).encode()
+    return hmac.new(key, value.encode(), hashlib.sha256).hexdigest()
+
+
+def make_session():
+    exp = str(int(time.time()) + SESSION_SECONDS)
+    return exp + "." + _sign(exp)
+
+
+def valid_session(token):
+    try:
+        exp, sig = token.split(".", 1)
+        return hmac.compare_digest(sig, _sign(exp)) and int(exp) > time.time()
+    except (ValueError, AttributeError):
+        return False
+
+
+def qr_svg(url):
+    img = qrcode.make(url, image_factory=qrcode.image.svg.SvgPathImage,
+                      box_size=10, border=2, error_correction=qrcode.constants.ERROR_CORRECT_M)
+    svg = img.to_string()
+    svg = svg.decode() if isinstance(svg, bytes) else svg
+    # sfondo bianco esplicito (leggibile anche su pagine scure e in stampa)
+    return re.sub(r"(<svg[^>]*>)", r'\1<rect width="100%" height="100%" fill="#fff"/>', svg, count=1)
+
+
+# ---------------------------------------------------------------------------
+# Pagine HTML
+# ---------------------------------------------------------------------------
+
+BASE_CSS = """
+  :root { color-scheme: dark; }
+  * { box-sizing: border-box; }
+  body { margin: 0; font-family: system-ui, -apple-system, "Segoe UI", Roboto, sans-serif;
+         background: #0f172a; color: #e2e8f0; }
+  a { color: #38bdf8; }
+  .btn { display: inline-flex; align-items: center; gap: 6px; padding: 8px 14px; border-radius: 8px;
+         border: 1px solid #334155; background: #1e293b; color: #e2e8f0; font: inherit; font-size: 14px;
+         cursor: pointer; text-decoration: none; }
+  .btn:hover { border-color: #38bdf8; }
+  .btn.primary { background: #38bdf8; border-color: #38bdf8; color: #0f172a; font-weight: 600; }
+  .btn.danger:hover { border-color: #f87171; color: #f87171; }
+  .btn:disabled { opacity: .5; cursor: default; }
+  input[type=text], input[type=password] { width: 100%; padding: 10px 12px; border-radius: 8px;
+         border: 1px solid #334155; background: #0b1222; color: #e2e8f0; font: inherit; }
+"""
+
+PLAYER = """<!DOCTYPE html>
+<html lang="it">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>{{title}} · {{site}}</title>
+<style>
+  :root { color-scheme: dark; }
+  * { box-sizing: border-box; }
+  body { margin: 0; min-height: 100vh; display: flex; align-items: center; justify-content: center;
+         font-family: system-ui, -apple-system, "Segoe UI", Roboto, sans-serif;
+         background: #0f172a; color: #e2e8f0; padding: 24px; }
+  .card { width: 100%; max-width: 420px; text-align: center; }
+  .site { font-size: 13px; letter-spacing: .12em; text-transform: uppercase; color: #94a3b8; }
+  h1 { font-size: 22px; font-weight: 600; margin: 10px 0 32px; word-break: break-word; }
+  #btn { width: 120px; height: 120px; border-radius: 50%; border: 0; cursor: pointer;
+         background: #38bdf8; color: #0f172a; display: inline-flex; align-items: center; justify-content: center;
+         box-shadow: 0 10px 30px rgba(56,189,248,.35); transition: transform .1s; }
+  #btn:active { transform: scale(.96); }
+  #btn svg { width: 48px; height: 48px; fill: currentColor; }
+  .bar { margin: 32px 0 8px; height: 6px; border-radius: 3px; background: #1e293b; cursor: pointer; }
+  .fill { height: 100%; width: 0; border-radius: 3px; background: #38bdf8; }
+  .time { display: flex; justify-content: space-between; font-size: 13px; color: #94a3b8;
+          font-variant-numeric: tabular-nums; }
+</style>
+</head>
+<body>
+<main class="card">
+  <div class="site">{{site}}</div>
+  <h1>{{title}}</h1>
+  <button id="btn" aria-label="Riproduci">
+    <svg id="ico" viewBox="0 0 24 24"><path d="M8 5v14l11-7z"/></svg>
+  </button>
+  <div class="bar" id="bar"><div class="fill" id="fill"></div></div>
+  <div class="time"><span id="cur">0:00</span><span id="dur">--:--</span></div>
+  <audio id="au" src="{{src}}" preload="metadata"></audio>
+</main>
+<script>
+  const au = document.getElementById("au"), btn = document.getElementById("btn"),
+        ico = document.getElementById("ico"), fill = document.getElementById("fill"),
+        bar = document.getElementById("bar");
+  const PLAY = '<path d="M8 5v14l11-7z"/>', PAUSE = '<path d="M6 5h4v14H6zM14 5h4v14h-4z"/>';
+  const fmt = s => isFinite(s) ? Math.floor(s / 60) + ":" + String(Math.floor(s % 60)).padStart(2, "0") : "--:--";
+  const sync = () => {
+    ico.innerHTML = au.paused ? PLAY : PAUSE;
+    btn.setAttribute("aria-label", au.paused ? "Riproduci" : "Pausa");
+  };
+  btn.onclick = () => au.paused ? au.play() : au.pause();
+  au.onplay = au.onpause = au.onended = sync;
+  au.onloadedmetadata = () => document.getElementById("dur").textContent = fmt(au.duration);
+  au.ontimeupdate = () => {
+    document.getElementById("cur").textContent = fmt(au.currentTime);
+    if (au.duration) fill.style.width = (au.currentTime / au.duration * 100) + "%";
+  };
+  bar.onclick = e => {
+    if (!au.duration) return;
+    const r = bar.getBoundingClientRect();
+    au.currentTime = (e.clientX - r.left) / r.width * au.duration;
+  };
+  // Tenta l'avvio automatico; se il browser lo blocca resta il pulsante Play.
+  au.play().catch(() => {});
+</script>
+</body>
+</html>
+"""
+
+NOT_FOUND = """<!DOCTYPE html><html lang="it"><head><meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1"><title>Non trovato</title>
+<style>body{margin:0;min-height:100vh;display:flex;align-items:center;justify-content:center;
+font-family:system-ui,sans-serif;background:#0f172a;color:#94a3b8}</style></head>
+<body><p>Contenuto non disponibile.</p></body></html>"""
+
+LOGIN = """<!DOCTYPE html>
+<html lang="it">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<meta name="robots" content="noindex">
+<title>Accesso · {{site}}</title>
+<style>""" + BASE_CSS + """
+  body { min-height: 100vh; display: flex; align-items: center; justify-content: center; padding: 24px; }
+  form { width: 100%; max-width: 340px; display: grid; gap: 14px; }
+  h1 { font-size: 20px; margin: 0 0 6px; }
+  .err { color: #f87171; font-size: 14px; min-height: 1em; margin: 0; }
+  .btn { justify-content: center; padding: 11px; }
+</style>
+</head>
+<body>
+<form method="post" action="/admin/login">
+  <h1>{{site}} · Audio QR</h1>
+  <input type="password" name="password" placeholder="Password" autofocus required autocomplete="current-password">
+  <p class="err">{{error}}</p>
+  <button class="btn primary">Accedi</button>
+</form>
+</body>
+</html>
+"""
+
+DASHBOARD = """<!DOCTYPE html>
+<html lang="it">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<meta name="robots" content="noindex">
+<title>Gestione audio · {{site}}</title>
+<style>""" + BASE_CSS + """
+  .wrap { max-width: 880px; margin: 0 auto; padding: 24px 16px 64px; }
+  header { display: flex; align-items: center; justify-content: space-between; gap: 12px; margin-bottom: 24px; }
+  header h1 { font-size: 20px; margin: 0; }
+  header form { margin: 0; }
+  .card { background: #111c33; border: 1px solid #1e293b; border-radius: 12px; padding: 18px; }
+  .upload h2 { font-size: 16px; margin: 0 0 14px; }
+  .drop { display: block; border: 2px dashed #334155; border-radius: 10px; padding: 22px; text-align: center;
+          color: #94a3b8; cursor: pointer; margin-bottom: 12px; }
+  .drop.over, .drop:hover { border-color: #38bdf8; color: #e2e8f0; }
+  .drop input { display: none; }
+  .row { display: flex; gap: 10px; align-items: center; }
+  .row label { white-space: nowrap; color: #94a3b8; font-size: 14px; }
+  .hint { font-size: 13px; color: #64748b; margin: 8px 0 0; }
+  .prog { height: 6px; background: #1e293b; border-radius: 3px; margin-top: 12px; overflow: hidden; }
+  .prog div { height: 100%; width: 0; background: #38bdf8; transition: width .2s; }
+  .msg { font-size: 14px; margin: 10px 0 0; min-height: 1em; }
+  .msg.err { color: #f87171; }
+  h2.list { font-size: 16px; margin: 32px 0 12px; color: #94a3b8; font-weight: 500; }
+  ul { list-style: none; padding: 0; margin: 0; display: grid; gap: 12px; }
+  .item { display: flex; gap: 18px; align-items: flex-start; }
+  .qr { width: 120px; height: 120px; border-radius: 8px; flex: none; background: #fff; }
+  .info { flex: 1; min-width: 0; }
+  .t { font-weight: 600; font-size: 17px; }
+  .url { font-size: 13px; word-break: break-all; }
+  .meta { font-size: 13px; color: #64748b; margin: 4px 0 10px; }
+  audio { width: 100%; height: 36px; }
+  .actions { display: flex; flex-wrap: wrap; gap: 8px; margin-top: 10px; }
+  .empty { color: #64748b; text-align: center; padding: 32px; }
+  @media (max-width: 560px) { .item { flex-direction: column; } .qr { width: 140px; height: 140px; } }
+</style>
+</head>
+<body>
+<div class="wrap">
+  <header>
+    <h1>{{site}} · Audio QR</h1>
+    <form method="post" action="/admin/logout"><button class="btn">Esci</button></form>
+  </header>
+
+  <section class="card upload">
+    <h2>Carica un nuovo audio</h2>
+    <form id="up">
+      <label class="drop" id="drop">
+        <input type="file" id="file" accept=".mp3,audio/mpeg">
+        <span id="dropTxt">Trascina qui un file .mp3 oppure clicca per sceglierlo</span>
+      </label>
+      <div class="row">
+        <label for="name">Nome nel link</label>
+        <input type="text" id="name" placeholder="es. visita-guidata" autocomplete="off">
+        <button class="btn primary" id="go">Carica</button>
+      </div>
+      <p class="hint">Link risultante: <span id="preview">{{public}}/p/…</span> · max {{max_mb}} MB</p>
+      <div class="prog" id="prog" hidden><div id="bar"></div></div>
+      <p class="msg" id="msg"></p>
+    </form>
+  </section>
+
+  <h2 class="list">Audio pubblicati ({{count}})</h2>
+  <ul>{{items}}</ul>
+</div>
+<script>
+  const EXIST = new Set({{existing}});
+  const MAX = {{max_bytes}}, PUBLIC = {{public_json}};
+  const $ = id => document.getElementById(id);
+  const slug = s => s.normalize("NFKD").replace(/[\\u0300-\\u036f]/g, "").toLowerCase().trim()
+                     .replace(/\\.mp3$/, "").replace(/[^a-z0-9]+/g, "-").replace(/^-+|-+$/g, "").slice(0, 80);
+  const msg = (t, err) => { $("msg").textContent = t; $("msg").className = "msg" + (err ? " err" : ""); };
+  const preview = () => { $("preview").textContent = PUBLIC + "/p/" + (slug($("name").value) || "…"); };
+
+  function pick(f) {
+    if (!f) return;
+    $("dropTxt").textContent = f.name + " (" + (f.size / 1048576).toFixed(1) + " MB)";
+    if (!$("name").dataset.touched) $("name").value = slug(f.name);
+    preview();
+  }
+  $("file").onchange = () => pick($("file").files[0]);
+  $("name").oninput = () => { $("name").dataset.touched = "1"; preview(); };
+  const drop = $("drop");
+  drop.ondragover = e => { e.preventDefault(); drop.classList.add("over"); };
+  drop.ondragleave = () => drop.classList.remove("over");
+  drop.ondrop = e => {
+    e.preventDefault(); drop.classList.remove("over");
+    $("file").files = e.dataTransfer.files; pick($("file").files[0]);
+  };
+
+  $("up").onsubmit = e => {
+    e.preventDefault();
+    const f = $("file").files[0];
+    if (!f) return msg("Scegli prima un file .mp3", true);
+    const name = slug($("name").value || f.name);
+    if (!name) return msg("Inserisci un nome valido (lettere e numeri)", true);
+    if (f.size > MAX) return msg("File troppo grande (max {{max_mb}} MB)", true);
+    let ow = 0;
+    if (EXIST.has(name)) {
+      if (!confirm('Esiste già "' + name + '". Vuoi sostituire l\\'audio? Il QR resta lo stesso.')) return;
+      ow = 1;
+    }
+    const x = new XMLHttpRequest();
+    x.open("PUT", "/admin/upload?name=" + encodeURIComponent(name) + "&overwrite=" + ow);
+    x.setRequestHeader("X-Requested-With", "fetch");
+    x.setRequestHeader("Content-Type", "audio/mpeg");
+    x.upload.onprogress = ev => { if (ev.lengthComputable) $("bar").style.width = (ev.loaded / ev.total * 100) + "%"; };
+    x.onload = () => {
+      if (x.status === 200) return location.reload();
+      let m = "Errore " + x.status;
+      try { m = JSON.parse(x.responseText).error || m; } catch (_) {}
+      msg(m, true); $("go").disabled = false;
+    };
+    x.onerror = () => { msg("Errore di rete durante il caricamento", true); $("go").disabled = false; };
+    $("go").disabled = true; $("prog").hidden = false; $("bar").style.width = "0"; msg("Caricamento…");
+    x.send(f);
+  };
+
+  document.querySelectorAll("[data-del]").forEach(b => b.onclick = async () => {
+    if (!confirm('Eliminare "' + b.dataset.del + '"?\\nI QR già stampati smetteranno di funzionare.')) return;
+    const r = await fetch("/admin/delete?name=" + encodeURIComponent(b.dataset.del),
+                          { method: "POST", headers: { "X-Requested-With": "fetch" } });
+    if (r.ok) location.reload(); else alert(r.status === 401 ? "Sessione scaduta: ricarica la pagina" : "Errore " + r.status);
+  });
+
+  document.querySelectorAll("[data-copy]").forEach(b => b.onclick = async () => {
+    try { await navigator.clipboard.writeText(b.dataset.copy); }
+    catch (_) { prompt("Copia il link:", b.dataset.copy); return; }
+    const t = b.textContent; b.textContent = "Copiato ✓"; setTimeout(() => b.textContent = t, 1500);
+  });
+</script>
+</body>
+</html>
+"""
+
+ITEM = """
+<li class="card item">
+  <img class="qr" src="/admin/qr/{{q}}.svg" alt="QR code di {{title}}">
+  <div class="info">
+    <div class="t">{{title}}</div>
+    <a class="url" href="{{url}}" target="_blank" rel="noopener">{{url}}</a>
+    <div class="meta">{{size}} · caricato il {{date}}</div>
+    <audio controls preload="none" src="/a/{{q}}.mp3"></audio>
+    <div class="actions">
+      <a class="btn" href="/admin/print/{{q}}" target="_blank">Stampa QR</a>
+      <a class="btn" href="/admin/qr/{{q}}.svg" download="qr-{{name}}.svg">Scarica QR</a>
+      <button class="btn" data-copy="{{url}}">Copia link</button>
+      <button class="btn danger" data-del="{{name}}">Elimina</button>
+    </div>
+  </div>
+</li>"""
+
+EMPTY = '<li class="card empty">Nessun audio caricato. Usa il riquadro qui sopra per aggiungerne uno.</li>'
+
+PRINT = """<!DOCTYPE html>
+<html lang="it">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<meta name="robots" content="noindex">
+<title>QR · {{title}}</title>
+<style>
+  @page { size: A4; margin: 15mm; }
+  * { box-sizing: border-box; }
+  body { margin: 0; font-family: system-ui, -apple-system, "Segoe UI", Roboto, sans-serif;
+         background: #e2e8f0; color: #0f172a; }
+  .bar { display: flex; gap: 12px; align-items: center; justify-content: center; flex-wrap: wrap;
+         padding: 14px; background: #0f172a; color: #e2e8f0; font-size: 14px; }
+  .bar button, .bar select { font: inherit; padding: 8px 14px; border-radius: 8px; border: 0; cursor: pointer; }
+  .bar button { background: #38bdf8; color: #0f172a; font-weight: 600; }
+  .sheet { width: 210mm; min-height: 270mm; margin: 20px auto; background: #fff; padding: 20mm;
+           display: flex; flex-direction: column; align-items: center; justify-content: center; text-align: center; }
+  .site { font-size: 12pt; letter-spacing: .15em; text-transform: uppercase; color: #475569; }
+  h1 { font-size: 26pt; margin: 6mm 0 10mm; outline: none; }
+  .qr { width: var(--qr, 100mm); height: var(--qr, 100mm); }
+  .cta { font-size: 14pt; margin: 10mm 0 3mm; outline: none; }
+  .url { font-size: 10pt; color: #64748b; }
+  [contenteditable]:hover { background: #f1f5f9; }
+  @media print {
+    body { background: #fff; }
+    .bar { display: none; }
+    .sheet { margin: 0; width: auto; min-height: 0; height: 265mm; padding: 0; }
+    [contenteditable]:hover { background: none; }
+  }
+</style>
+</head>
+<body>
+<div class="bar">
+  <span>I testi sono modificabili: clicca per cambiarli.</span>
+  <label>Dimensione QR
+    <select id="size">
+      <option value="60mm">Piccolo (6 cm)</option>
+      <option value="100mm" selected>Medio (10 cm)</option>
+      <option value="150mm">Grande (15 cm)</option>
+    </select>
+  </label>
+  <button onclick="window.print()">Stampa</button>
+</div>
+<div class="sheet">
+  <div class="site" contenteditable="true">{{site}}</div>
+  <h1 contenteditable="true">{{title}}</h1>
+  <img class="qr" src="/admin/qr/{{q}}.svg" alt="QR code">
+  <p class="cta" contenteditable="true">Inquadra il QR code per ascoltare</p>
+  <div class="url">{{url}}</div>
+</div>
+<script>
+  document.getElementById("size").onchange = e =>
+    document.documentElement.style.setProperty("--qr", e.target.value);
+</script>
+</body>
+</html>
+"""
+
+
+# ---------------------------------------------------------------------------
+# Server
+# ---------------------------------------------------------------------------
+
+class Handler(BaseHTTPRequestHandler):
+    server_version = "mp3player"
+    sys_version = ""
+
+    def do_GET(self):
+        self._route("GET")
+
+    def do_HEAD(self):
+        self._route("HEAD")
+
+    def do_POST(self):
+        self._route("POST")
+
+    def do_PUT(self):
+        self._route("PUT")
+
+    def _route(self, method):
+        path = unquote(urlsplit(self.path).path)
+        head = method == "HEAD"
+
+        if method in ("GET", "HEAD"):
+            if path == "/health":
+                return self._send(HTTPStatus.OK, "ok", "text/plain", head)
+            if path.startswith("/p/"):
+                return self._player(path[3:].strip("/"), head)
+            if path.startswith("/a/") and path.endswith(".mp3"):
+                return self._audio(path[3:-4], head)
+            if path in ("/admin", "/admin/"):
+                return self._dashboard(head) if self._authed() else self._redirect("/admin/login")
+            if path == "/admin/login":
+                if self._authed():
+                    return self._redirect("/admin")
+                return self._login_page("", head)
+            if path.startswith("/admin/qr/") and path.endswith(".svg"):
+                return self._qr(path[10:-4], head)
+            if path.startswith("/admin/print/"):
+                return self._print(path[13:].strip("/"), head)
+        elif method == "POST":
+            if path == "/admin/login":
+                return self._login()
+            if path == "/admin/logout":
+                return self._logout()
+            if path == "/admin/delete":
+                return self._delete()
+        elif method == "PUT" and path == "/admin/upload":
+            return self._upload()
+
+        self._send(HTTPStatus.NOT_FOUND, NOT_FOUND, "text/html", head)
+
+    # --- pagine pubbliche -------------------------------------------------
+    def _player(self, name, head):
+        if not mp3_path(name):
+            return self._send(HTTPStatus.NOT_FOUND, NOT_FOUND, "text/html", head)
+        body = render(PLAYER, title=html.escape(pretty_title(name)), site=html.escape(SITE_NAME),
+                      src="../a/" + quote(name) + ".mp3")
+        self._send(HTTPStatus.OK, body, "text/html", head, cache="no-cache")
+
+    def _audio(self, name, head):
+        path = mp3_path(name)
+        if not path:
+            return self._send(HTTPStatus.NOT_FOUND, "not found", "text/plain", head)
+
+        size = os.path.getsize(path)
+        start, end = 0, size - 1
+        status = HTTPStatus.OK
+
+        rng = self.headers.get("Range")
+        if rng:
+            m = re.match(r"bytes=(\d*)-(\d*)$", rng.strip())
+            if not m or (m.group(1) == "" and m.group(2) == ""):
+                return self._range_not_satisfiable(size)
+            if m.group(1) == "":
+                start = max(0, size - int(m.group(2)))
+            else:
+                start = int(m.group(1))
+                if m.group(2):
+                    end = min(int(m.group(2)), size - 1)
+            if start > end or start >= size:
+                return self._range_not_satisfiable(size)
+            status = HTTPStatus.PARTIAL_CONTENT
+
+        length = end - start + 1
+        self.send_response(status)
+        self.send_header("Content-Type", "audio/mpeg")
+        self.send_header("Accept-Ranges", "bytes")
+        self.send_header("Content-Length", str(length))
+        # no-cache: se l'audio viene sostituito, il QR riproduce subito la versione nuova
+        self.send_header("Cache-Control", "no-cache")
+        self.send_header("Last-Modified", self.date_time_string(os.path.getmtime(path)))
+        if status == HTTPStatus.PARTIAL_CONTENT:
+            self.send_header("Content-Range", "bytes %d-%d/%d" % (start, end, size))
+        self.end_headers()
+        if head:
+            return
+        try:
+            with open(path, "rb") as f:
+                f.seek(start)
+                remaining = length
+                while remaining > 0:
+                    data = f.read(min(CHUNK, remaining))
+                    if not data:
+                        break
+                    self.wfile.write(data)
+                    remaining -= len(data)
+        except (BrokenPipeError, ConnectionResetError):
+            pass
+
+    # --- autenticazione ----------------------------------------------------
+    def _client_ip(self):
+        ip = self.client_address[0]
+        if ip in ("127.0.0.1", "::1"):
+            fwd = self.headers.get("X-Real-IP") or (self.headers.get("X-Forwarded-For") or "").split(",")[-1]
+            ip = fwd.strip() or ip
+        return ip
+
+    def _https(self):
+        return self.headers.get("X-Forwarded-Proto", "").lower() == "https"
+
+    def _authed(self):
+        c = SimpleCookie(self.headers.get("Cookie", ""))
+        return COOKIE in c and valid_session(c[COOKIE].value)
+
+    def _guard(self):
+        """Per le azioni che modificano: login + header anti-CSRF."""
+        if not self._authed():
+            self._json(HTTPStatus.UNAUTHORIZED, {"error": "Sessione scaduta: ricarica la pagina"})
+            return False
+        if self.headers.get("X-Requested-With") != "fetch":
+            self._json(HTTPStatus.FORBIDDEN, {"error": "Richiesta non valida"})
+            return False
+        return True
+
+    def _login_page(self, error, head=False, status=HTTPStatus.OK):
+        body = render(LOGIN, site=html.escape(SITE_NAME), error=html.escape(error))
+        self._send(status, body, "text/html", head)
+
+    def _login(self):
+        body = self._read_body(4096)
+        ip = self._client_ip()
+        now = time.time()
+        with LOGIN_LOCK:
+            fails = [t for t in LOGIN_FAILS.get(ip, []) if now - t < FAIL_WINDOW]
+            LOGIN_FAILS[ip] = fails
+        if len(fails) >= MAX_FAILS:
+            return self._login_page("Troppi tentativi. Riprova tra qualche minuto.", status=HTTPStatus.TOO_MANY_REQUESTS)
+        if not ADMIN_PASSWORD_HASH:
+            return self._login_page("Password non configurata sul server (ADMIN_PASSWORD_HASH).")
+
+        pw = parse_qs((body or b"").decode("utf-8", "replace")).get("password", [""])[0]
+        if not check_password(pw):
+            with LOGIN_LOCK:
+                LOGIN_FAILS.setdefault(ip, []).append(now)
+            time.sleep(1)
+            return self._login_page("Password errata.", status=HTTPStatus.UNAUTHORIZED)
+
+        with LOGIN_LOCK:
+            LOGIN_FAILS.pop(ip, None)
+        self._redirect("/admin", cookie=self._cookie(make_session(), SESSION_SECONDS))
+
+    def _logout(self):
+        self._read_body(4096)
+        self._redirect("/admin/login", cookie=self._cookie("", 0))
+
+    def _cookie(self, value, max_age):
+        c = "%s=%s; Path=/; Max-Age=%d; HttpOnly; SameSite=Lax" % (COOKIE, value, max_age)
+        return c + "; Secure" if self._https() else c
+
+    # --- area di gestione --------------------------------------------------
+    def _public_base(self):
+        if PUBLIC_URL:
+            return PUBLIC_URL
+        proto = "https" if self._https() else "http"
+        return "%s://%s" % (proto, self.headers.get("Host", "%s:%d" % (HOST, PORT)))
+
+    def _dashboard(self, head):
+        base = self._public_base()
+        files = list_audio()
+        rows = []
+        for name, size, mtime in files:
+            rows.append(render(
+                ITEM, q=quote(name), name=html.escape(name), title=html.escape(pretty_title(name)),
+                url=html.escape(base + "/p/" + quote(name)), size=fmt_size(size),
+                date=time.strftime("%d/%m/%Y %H:%M", time.localtime(mtime))))
+        body = render(
+            DASHBOARD, site=html.escape(SITE_NAME), public=html.escape(base),
+            public_json=json.dumps(base).replace("<", "\\u003c"),
+            existing=json.dumps([f[0].lower() for f in files]).replace("<", "\\u003c"),
+            max_mb=MAX_UPLOAD // (1024 * 1024), max_bytes=MAX_UPLOAD,
+            count=len(files), items="".join(rows) or EMPTY)
+        self._send(HTTPStatus.OK, body, "text/html", head)
+
+    def _qr(self, name, head):
+        if not self._authed():
+            return self._send(HTTPStatus.UNAUTHORIZED, "login richiesto", "text/plain", head)
+        if not mp3_path(name):
+            return self._send(HTTPStatus.NOT_FOUND, "not found", "text/plain", head)
+        if qrcode is None:
+            return self._send(HTTPStatus.SERVICE_UNAVAILABLE, "libreria qrcode mancante", "text/plain", head)
+        svg = qr_svg(self._public_base() + "/p/" + quote(name))
+        self._send(HTTPStatus.OK, svg, "image/svg+xml", head, cache="private, max-age=300")
+
+    def _print(self, name, head):
+        if not self._authed():
+            return self._redirect("/admin/login")
+        if not mp3_path(name):
+            return self._send(HTTPStatus.NOT_FOUND, NOT_FOUND, "text/html", head)
+        body = render(PRINT, q=quote(name), title=html.escape(pretty_title(name)),
+                      site=html.escape(SITE_NAME), url=html.escape(self._public_base() + "/p/" + quote(name)))
+        self._send(HTTPStatus.OK, body, "text/html", head)
+
+    def _upload(self):
+        # Il corpo non letto va scartato chiudendo la connessione
+        self.close_connection = True
+        if not self._guard():
+            return
+        q = parse_qs(urlsplit(self.path).query)
+        name = slugify(q.get("name", [""])[0])
+        overwrite = q.get("overwrite", ["0"])[0] == "1"
+        if not name:
+            return self._json(HTTPStatus.BAD_REQUEST, {"error": "Nome non valido"})
+        try:
+            length = int(self.headers.get("Content-Length", ""))
+        except ValueError:
+            return self._json(HTTPStatus.LENGTH_REQUIRED, {"error": "Dimensione mancante"})
+        if length <= 0:
+            return self._json(HTTPStatus.BAD_REQUEST, {"error": "File vuoto"})
+        if length > MAX_UPLOAD:
+            return self._json(HTTPStatus.REQUEST_ENTITY_TOO_LARGE,
+                              {"error": "File troppo grande (max %d MB)" % (MAX_UPLOAD // 1048576)})
+        dest = os.path.join(MP3_DIR, name + ".mp3")
+        if os.path.exists(dest) and not overwrite:
+            return self._json(HTTPStatus.CONFLICT, {"error": "Esiste già un audio con questo nome"})
+
+        tmp = "%s.part-%s" % (dest, secrets.token_hex(4))
+        try:
+            with open(tmp, "wb") as f:
+                remaining, first = length, b""
+                while remaining > 0:
+                    data = self.rfile.read(min(CHUNK, remaining))
+                    if not data:
+                        break
+                    if not first:
+                        first = data[:4]
+                    f.write(data)
+                    remaining -= len(data)
+            if remaining:
+                os.remove(tmp)
+                return self._json(HTTPStatus.BAD_REQUEST, {"error": "Caricamento interrotto"})
+            if not looks_like_mp3(first):
+                os.remove(tmp)
+                return self._json(HTTPStatus.UNSUPPORTED_MEDIA_TYPE, {"error": "Il file non sembra un mp3"})
+            os.replace(tmp, dest)
+        except OSError as e:
+            if os.path.exists(tmp):
+                os.remove(tmp)
+            return self._json(HTTPStatus.INTERNAL_SERVER_ERROR, {"error": "Errore di scrittura: %s" % e.strerror})
+        self.log_message("upload %s (%d byte)", name, length)
+        self._json(HTTPStatus.OK, {"name": name, "url": self._public_base() + "/p/" + name})
+
+    def _delete(self):
+        self._read_body(4096)
+        if not self._guard():
+            return
+        name = parse_qs(urlsplit(self.path).query).get("name", [""])[0]
+        path = mp3_path(name)
+        if not path:
+            return self._json(HTTPStatus.NOT_FOUND, {"error": "Non trovato"})
+        os.remove(path)
+        self.log_message("delete %s", name)
+        self._json(HTTPStatus.OK, {"ok": True})
+
+    # --- helper ------------------------------------------------------------
+    def _read_body(self, limit):
+        try:
+            n = int(self.headers.get("Content-Length", "0"))
+        except ValueError:
+            return b""
+        if n > limit:
+            self.close_connection = True
+            return b""
+        return self.rfile.read(n) if n > 0 else b""
+
+    def _range_not_satisfiable(self, size):
+        self.send_response(HTTPStatus.REQUESTED_RANGE_NOT_SATISFIABLE)
+        self.send_header("Content-Range", "bytes */%d" % size)
+        self.send_header("Content-Length", "0")
+        self.end_headers()
+
+    def _redirect(self, location, cookie=None):
+        self.send_response(HTTPStatus.SEE_OTHER)
+        self.send_header("Location", location)
+        self.send_header("Content-Length", "0")
+        self.send_header("Cache-Control", "no-store")
+        if cookie:
+            self.send_header("Set-Cookie", cookie)
+        self.end_headers()
+
+    def _json(self, status, obj):
+        self._send(status, json.dumps(obj), "application/json", False)
+
+    def _send(self, status, text, ctype, head, cache="no-store"):
+        data = text.encode("utf-8")
+        self.send_response(status)
+        self.send_header("Content-Type", ctype + "; charset=utf-8")
+        self.send_header("Content-Length", str(len(data)))
+        self.send_header("Cache-Control", cache)
+        self.send_header("X-Content-Type-Options", "nosniff")
+        self.send_header("Referrer-Policy", "same-origin")
+        if ctype == "text/html":
+            self.send_header("X-Frame-Options", "DENY")
+        self.end_headers()
+        if not head:
+            self.wfile.write(data)
+
+    def log_message(self, fmt, *args):
+        print("%s %s" % (self._client_ip(), fmt % args), flush=True)
+
+
+def main():
+    if "--hash-password" in sys.argv:
+        if sys.stdin.isatty():
+            import getpass
+            pw = getpass.getpass("Nuova password: ")
+            if pw != getpass.getpass("Ripeti password: "):
+                sys.exit("Le password non coincidono")
+        else:
+            pw = sys.stdin.read().rstrip("\r\n")
+        if len(pw) < 8:
+            sys.exit("La password deve avere almeno 8 caratteri")
+        print(hash_password(pw))
+        return
+
+    os.makedirs(MP3_DIR, exist_ok=True)
+    if not os.environ.get("SECRET_KEY"):
+        print("ATTENZIONE: SECRET_KEY non impostata, le sessioni scadranno a ogni riavvio", flush=True)
+    if not ADMIN_PASSWORD_HASH:
+        print("ATTENZIONE: ADMIN_PASSWORD_HASH non impostata, l'area /admin è disattivata", flush=True)
+    if qrcode is None:
+        print("ATTENZIONE: libreria qrcode non installata, i QR non verranno generati", flush=True)
+
+    ThreadingHTTPServer.daemon_threads = True
+    srv = ThreadingHTTPServer((HOST, PORT), Handler)
+    print("Riproduttore MP3 su http://%s:%d  (cartella: %s)" % (HOST, PORT, MP3_DIR), flush=True)
+    try:
+        srv.serve_forever()
+    except KeyboardInterrupt:
+        pass
+
+
+if __name__ == "__main__":
+    main()
