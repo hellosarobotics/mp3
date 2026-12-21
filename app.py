@@ -553,7 +553,7 @@ PRINT = """<!DOCTYPE html>
   <div class="site" contenteditable="true">{{site}}</div>
   <h1 contenteditable="true">{{title}}</h1>
   <img class="qr" src="/gestione/qr/{{q}}.svg" alt="QR code">
-  <p class="cta" contenteditable="true">Inquadra il QR code per ascoltare</p>
+  <p class="cta" contenteditable="true">Inquadra il QR code</p>
   <div class="url">{{url}}</div>
 </div>
 <script>
