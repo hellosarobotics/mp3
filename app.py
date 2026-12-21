@@ -103,6 +103,40 @@ def pretty_title(name):
     return name.replace("_", " ").replace("-", " ").strip()
 
 
+# Titoli scritti dall'utente (con maiuscole, spazi, accenti), salvati accanto agli audio
+TITLES_FILE = os.path.join(MP3_DIR, "titoli.json")
+TITLES_LOCK = threading.Lock()
+
+
+def load_titles():
+    try:
+        with open(TITLES_FILE, encoding="utf-8") as f:
+            data = json.load(f)
+        return data if isinstance(data, dict) else {}
+    except (OSError, ValueError):
+        return {}
+
+
+def set_title(name, title):
+    """Imposta (o rimuove, se vuoto) il titolo di un audio."""
+    title = re.sub(r"\s+", " ", title or "").strip()[:120]
+    with TITLES_LOCK:
+        titles = load_titles()
+        if title:
+            titles[name] = title
+        else:
+            titles.pop(name, None)
+        tmp = TITLES_FILE + ".tmp"
+        with open(tmp, "w", encoding="utf-8") as f:
+            json.dump(titles, f, ensure_ascii=False, indent=1)
+        os.replace(tmp, TITLES_FILE)
+
+
+def get_title(name, titles=None):
+    titles = load_titles() if titles is None else titles
+    return titles.get(name) or pretty_title(name)
+
+
 def list_audio():
     items = []
     for f in os.listdir(MP3_DIR):
@@ -347,7 +381,7 @@ DASHBOARD = """<!DOCTYPE html>
   .drop.over, .drop:hover { border-color: #38bdf8; color: #e2e8f0; }
   .drop input { display: none; }
   .row { display: flex; gap: 10px; align-items: center; }
-  .row label { white-space: nowrap; color: #94a3b8; font-size: 14px; }
+  .row label { white-space: nowrap; color: #94a3b8; font-size: 14px; min-width: 112px; }
   .hint { font-size: 13px; color: #64748b; margin: 8px 0 0; }
   .prog { height: 6px; background: #1e293b; border-radius: 3px; margin-top: 12px; overflow: hidden; }
   .prog div { height: 100%; width: 0; background: #38bdf8; transition: width .2s; }
@@ -382,6 +416,10 @@ DASHBOARD = """<!DOCTYPE html>
         <span id="dropTxt">Trascina qui un file audio (mp3, m4a, wav) oppure clicca per sceglierlo</span>
       </label>
       <div class="row">
+        <label for="title">Titolo</label>
+        <input type="text" id="title" placeholder="es. Visita Guidata" autocomplete="off" maxlength="120">
+      </div>
+      <div class="row" style="margin-top:10px">
         <label for="name">Nome nel link</label>
         <input type="text" id="name" placeholder="es. visita-guidata" autocomplete="off">
         <button class="btn primary" id="go">Carica</button>
@@ -403,13 +441,20 @@ DASHBOARD = """<!DOCTYPE html>
   const msg = (t, err) => { $("msg").textContent = t; $("msg").className = "msg" + (err ? " err" : ""); };
   const preview = () => { $("preview").textContent = PUBLIC + "/p/" + (slug($("name").value) || "…"); };
 
+  // Il titolo resta come scritto (maiuscole, spazi, accenti); il nome nel link ne deriva in minuscolo
   function pick(f) {
     if (!f) return;
     $("dropTxt").textContent = f.name + " (" + (f.size / 1048576).toFixed(1) + " MB)";
-    if (!$("name").dataset.touched) $("name").value = slug(f.name);
+    if (!$("title").dataset.touched) $("title").value = f.name.replace(/\\.[A-Za-z0-9]{2,4}$/, "");
+    if (!$("name").dataset.touched) $("name").value = slug($("title").value);
     preview();
   }
   $("file").onchange = () => pick($("file").files[0]);
+  $("title").oninput = () => {
+    $("title").dataset.touched = "1";
+    if (!$("name").dataset.touched) $("name").value = slug($("title").value);
+    preview();
+  };
   $("name").oninput = () => { $("name").dataset.touched = "1"; preview(); };
   const drop = $("drop");
   drop.ondragover = e => { e.preventDefault(); drop.classList.add("over"); };
@@ -454,7 +499,8 @@ DASHBOARD = """<!DOCTYPE html>
       ow = 1;
     }
     const x = new XMLHttpRequest();
-    x.open("PUT", "/gestione/carica?name=" + encodeURIComponent(name) + "&overwrite=" + ow);
+    x.open("PUT", "/gestione/carica?name=" + encodeURIComponent(name) + "&overwrite=" + ow +
+                  "&title=" + encodeURIComponent($("title").value.trim()));
     x.setRequestHeader("X-Requested-With", "fetch");
     x.setRequestHeader("Content-Type", "application/octet-stream");
     x.upload.onprogress = ev => { if (ev.lengthComputable) $("bar").style.width = (ev.loaded / ev.total * 100) + "%"; };
@@ -472,6 +518,14 @@ DASHBOARD = """<!DOCTYPE html>
   document.querySelectorAll("[data-del]").forEach(b => b.onclick = async () => {
     if (!confirm('Eliminare "' + b.dataset.del + '"?\\nI QR già stampati smetteranno di funzionare.')) return;
     const r = await fetch("/gestione/elimina?name=" + encodeURIComponent(b.dataset.del),
+                          { method: "POST", headers: { "X-Requested-With": "fetch" } });
+    if (r.ok) location.reload(); else alert(r.status === 401 ? "Sessione scaduta: ricarica la pagina" : "Errore " + r.status);
+  });
+
+  document.querySelectorAll("[data-ren]").forEach(b => b.onclick = async () => {
+    const t = prompt("Titolo mostrato nel player e nella stampa del QR:", b.dataset.title);
+    if (t === null) return;
+    const r = await fetch("/gestione/titolo?name=" + encodeURIComponent(b.dataset.ren) + "&title=" + encodeURIComponent(t.trim()),
                           { method: "POST", headers: { "X-Requested-With": "fetch" } });
     if (r.ok) location.reload(); else alert(r.status === 401 ? "Sessione scaduta: ricarica la pagina" : "Errore " + r.status);
   });
@@ -497,6 +551,7 @@ ITEM = """
     <div class="actions">
       <a class="btn" href="/gestione/stampa/{{q}}" target="_blank">Stampa QR</a>
       <a class="btn" href="/gestione/qr/{{q}}.svg" download="qr-{{name}}.svg">Scarica QR</a>
+      <button class="btn" data-ren="{{name}}" data-title="{{title}}">Modifica titolo</button>
       <button class="btn" data-copy="{{url}}">Copia link</button>
       <button class="btn danger" data-del="{{name}}">Elimina</button>
     </div>
@@ -617,6 +672,8 @@ class Handler(BaseHTTPRequestHandler):
                 return self._delete()
             if path == "/gestione/verifica":
                 return self._upload_check()
+            if path == "/gestione/titolo":
+                return self._rename()
         elif method == "PUT" and path == "/gestione/carica":
             return self._upload()
 
@@ -627,7 +684,7 @@ class Handler(BaseHTTPRequestHandler):
         found = audio_file(name)
         if not found:
             return self._send(HTTPStatus.NOT_FOUND, NOT_FOUND, "text/html", head)
-        body = render(PLAYER, title=html.escape(pretty_title(name)), site=html.escape(SITE_NAME),
+        body = render(PLAYER, title=html.escape(get_title(name)), site=html.escape(SITE_NAME),
                       src="../a/" + quote(name) + found[1])
         self._send(HTTPStatus.OK, body, "text/html", head, cache="no-cache")
 
@@ -753,10 +810,11 @@ class Handler(BaseHTTPRequestHandler):
     def _dashboard(self, head):
         base = self._public_base()
         files = list_audio()
+        titles = load_titles()
         rows = []
         for name, ext, size, mtime in files:
             rows.append(render(
-                ITEM, q=quote(name), name=html.escape(name), title=html.escape(pretty_title(name)),
+                ITEM, q=quote(name), name=html.escape(name), title=html.escape(get_title(name, titles)),
                 url=html.escape(base + "/p/" + quote(name)), size=fmt_size(size), ext=ext,
                 fmt=ext[1:].upper(),
                 date=time.strftime("%d/%m/%Y %H:%M", time.localtime(mtime))))
@@ -782,7 +840,7 @@ class Handler(BaseHTTPRequestHandler):
             return self._redirect("/gestione/accesso")
         if not audio_file(name):
             return self._send(HTTPStatus.NOT_FOUND, NOT_FOUND, "text/html", head)
-        body = render(PRINT, q=quote(name), title=html.escape(pretty_title(name)),
+        body = render(PRINT, q=quote(name), title=html.escape(get_title(name)),
                       site=html.escape(SITE_NAME), url=html.escape(self._public_base() + "/p/" + quote(name)))
         self._send(HTTPStatus.OK, body, "text/html", head)
 
@@ -863,8 +921,24 @@ class Handler(BaseHTTPRequestHandler):
             if os.path.exists(tmp):
                 os.remove(tmp)
             return self._json(HTTPStatus.INTERNAL_SERVER_ERROR, {"error": "Errore di scrittura: %s" % e.strerror})
+        try:
+            set_title(name, q.get("title", [""])[0])
+        except OSError:
+            pass  # il titolo è facoltativo: in mancanza si usa il nome
         self.log_message("upload %s%s (%d byte)", name, ext, length)
         self._json(HTTPStatus.OK, {"name": name, "url": self._public_base() + "/p/" + name})
+
+    def _rename(self):
+        self._read_body(4096)
+        if not self._guard():
+            return
+        q = parse_qs(urlsplit(self.path).query)
+        name = q.get("name", [""])[0]
+        if not audio_file(name):
+            return self._json(HTTPStatus.NOT_FOUND, {"error": "Non trovato"})
+        set_title(name, q.get("title", [""])[0])
+        self.log_message("titolo %s", name)
+        self._json(HTTPStatus.OK, {"ok": True, "title": get_title(name)})
 
     def _delete(self):
         self._read_body(4096)
@@ -875,6 +949,7 @@ class Handler(BaseHTTPRequestHandler):
         if not found:
             return self._json(HTTPStatus.NOT_FOUND, {"error": "Non trovato"})
         os.remove(found[0])
+        set_title(name, "")
         self.log_message("delete %s", name)
         self._json(HTTPStatus.OK, {"ok": True})
 

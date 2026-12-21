@@ -42,10 +42,13 @@ systemctl restart mp3player         # riavvio
 
 ## Uso dell'area di gestione
 
-- **Carica**: trascina un file audio, scegli il nome che comparirà nel link (es. `visita-guidata`), premi *Carica*.
+- **Carica**: trascina un file audio, scrivi il **titolo** (resta come lo scrivi, con maiuscole e accenti:
+  è quello mostrato nel player e nella stampa) e controlla il **nome nel link**, generato in minuscolo
+  dal titolo (es. `visita-guidata`), poi premi *Carica*.
   Formati accettati: **mp3, m4a (AAC), wav**, riconosciuti dal contenuto e non dall'estensione
   (un memo vocale m4a rinominato .mp3 viene accettato). OGG, FLAC, WMA ecc. vanno convertiti in mp3.
 - **Sostituisci**: carica un file con lo stesso nome e conferma: il QR già stampato resta valido.
+- **Modifica titolo**: cambia il titolo senza toccare link e QR.
 - **Stampa QR**: apre un foglio A4 con titolo e testo modificabili e tre dimensioni del QR.
 - **Scarica QR**: file SVG vettoriale, adatto alla tipografia.
 - **Elimina**: rimuove l'audio; i QR già stampati per quel nome mostreranno "Contenuto non disponibile".
@@ -55,7 +58,7 @@ systemctl restart mp3player         # riavvio
 | Percorso | Contenuto |
 |---|---|
 | `/opt/mp3player/app.py` | applicazione |
-| `/var/lib/mp3player/audio/` | i file audio (da includere nei backup) |
+| `/var/lib/mp3player/audio/` | i file audio e `titoli.json` (da includere nei backup) |
 | `/etc/mp3player.env` | configurazione (dominio, password cifrata, limite upload 100 MB) |
 
 ## Prova in locale
