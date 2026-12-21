@@ -150,7 +150,8 @@ c_ok "Servizio $SERVICE attivo sulla porta $PORT"
 
 # --- reverse proxy (scritto solo la prima volta, per non perdere l'HTTPS di certbot) ---
 if [ "$WEB" = nginx ]; then
-  if [ -d /etc/nginx/sites-available ]; then
+  # sites-available solo se nginx.conf include davvero sites-enabled, altrimenti conf.d
+  if [ -d /etc/nginx/sites-available ] && grep -qE '^\s*include\s+/etc/nginx/sites-enabled' /etc/nginx/nginx.conf; then
     CONF=/etc/nginx/sites-available/$SERVICE
     LINK=/etc/nginx/sites-enabled/$SERVICE
   else

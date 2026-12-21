@@ -27,7 +27,8 @@ Occupa poche decine di MB di RAM.
 4. Apri **https://mp3.sa-robotics.com/admin**.
 
 L'installer:
-- installa Python, nginx (o usa apache se è già attivo) e certbot;
+- installa Python e certbot; usa il nginx già presente aggiungendo solo un nuovo sito
+  per il dominio, senza modificare gli altri (se trova apache attivo usa invece quello);
 - crea l'utente di sistema `mp3player`, il servizio systemd `mp3player` e il proxy verso la porta 8090;
 - attiva l'HTTPS con Let's Encrypt (se il DNS punta già alla VPS);
 - si può rilanciare per aggiornare `app.py`: configurazione, password, audio e HTTPS restano invariati.
