@@ -396,7 +396,6 @@ DASHBOARD = """<!DOCTYPE html>
   <ul>{{items}}</ul>
 </div>
 <script>
-  const EXIST = new Set({{existing}});
   const MAX = {{max_bytes}}, PUBLIC = {{public_json}};
   const $ = id => document.getElementById(id);
   const slug = s => s.normalize("NFKD").replace(/[\\u0300-\\u036f]/g, "").toLowerCase().trim()
@@ -420,16 +419,38 @@ DASHBOARD = """<!DOCTYPE html>
     $("file").files = e.dataTransfer.files; pick($("file").files[0]);
   };
 
-  $("up").onsubmit = e => {
+  const done = (t, err) => { msg(t, err); $("go").disabled = false; };
+
+  // Dopo un errore di rete verifica se il server risponde, per dare un messaggio utile
+  async function networkError() {
+    let up = false;
+    try { up = (await fetch("/health", { cache: "no-store" })).ok; } catch (_) {}
+    done(up ? "Connessione interrotta durante il caricamento. Riprova; se succede ancora controlla il log del server."
+            : "Il server non risponde (forse si sta riavviando). Riprova tra qualche secondo.", true);
+  }
+
+  $("up").onsubmit = async e => {
     e.preventDefault();
     const f = $("file").files[0];
     if (!f) return msg("Scegli prima un file audio", true);
     const name = slug($("name").value || f.name);
     if (!name) return msg("Inserisci un nome valido (lettere e numeri)", true);
     if (f.size > MAX) return msg("File troppo grande (max {{max_mb}} MB)", true);
+    $("go").disabled = true; msg("Controllo…");
+
+    // Controllo preliminare (sessione, nome, dimensione, esistenza) prima di inviare il file:
+    // così ogni rifiuto arriva come messaggio leggibile e non come connessione interrotta.
+    let chk;
+    try {
+      const r = await fetch("/admin/upload-check?name=" + encodeURIComponent(name) + "&size=" + f.size,
+                            { method: "POST", headers: { "X-Requested-With": "fetch" }, cache: "no-store" });
+      chk = await r.json().catch(() => ({ error: "Errore " + r.status }));
+      if (!r.ok) return done(chk.error || "Errore " + r.status, true);
+    } catch (_) { return networkError(); }
+
     let ow = 0;
-    if (EXIST.has(name)) {
-      if (!confirm('Esiste già "' + name + '". Vuoi sostituire l\\'audio? Il QR resta lo stesso.')) return;
+    if (chk.exists) {
+      if (!confirm('Esiste già "' + name + '". Vuoi sostituire l\\'audio? Il QR resta lo stesso.')) return done("");
       ow = 1;
     }
     const x = new XMLHttpRequest();
@@ -441,10 +462,10 @@ DASHBOARD = """<!DOCTYPE html>
       if (x.status === 200) return location.reload();
       let m = "Errore " + x.status;
       try { m = JSON.parse(x.responseText).error || m; } catch (_) {}
-      msg(m, true); $("go").disabled = false;
+      done(m, true);
     };
-    x.onerror = () => { msg("Errore di rete durante il caricamento", true); $("go").disabled = false; };
-    $("go").disabled = true; $("prog").hidden = false; $("bar").style.width = "0"; msg("Caricamento…");
+    x.onerror = networkError;
+    $("prog").hidden = false; $("bar").style.width = "0"; msg("Caricamento…");
     x.send(f);
   };
 
@@ -594,6 +615,8 @@ class Handler(BaseHTTPRequestHandler):
                 return self._logout()
             if path == "/admin/delete":
                 return self._delete()
+            if path == "/admin/upload-check":
+                return self._upload_check()
         elif method == "PUT" and path == "/admin/upload":
             return self._upload()
 
@@ -677,7 +700,8 @@ class Handler(BaseHTTPRequestHandler):
     def _guard(self):
         """Per le azioni che modificano: login + header anti-CSRF."""
         if not self._authed():
-            self._json(HTTPStatus.UNAUTHORIZED, {"error": "Sessione scaduta: ricarica la pagina"})
+            self.log_message("richiesta rifiutata %s: sessione non valida", self.path)
+            self._json(HTTPStatus.UNAUTHORIZED, {"error": "Sessione scaduta: ricarica la pagina e accedi di nuovo"})
             return False
         if self.headers.get("X-Requested-With") != "fetch":
             self._json(HTTPStatus.FORBIDDEN, {"error": "Richiesta non valida"})
@@ -739,7 +763,6 @@ class Handler(BaseHTTPRequestHandler):
         body = render(
             DASHBOARD, site=html.escape(SITE_NAME), public=html.escape(base),
             public_json=json.dumps(base).replace("<", "\\u003c"),
-            existing=json.dumps([f[0].lower() for f in files]).replace("<", "\\u003c"),
             max_mb=MAX_UPLOAD // (1024 * 1024), max_bytes=MAX_UPLOAD,
             count=len(files), items="".join(rows) or EMPTY)
         self._send(HTTPStatus.OK, body, "text/html", head)
@@ -763,27 +786,48 @@ class Handler(BaseHTTPRequestHandler):
                       site=html.escape(SITE_NAME), url=html.escape(self._public_base() + "/p/" + quote(name)))
         self._send(HTTPStatus.OK, body, "text/html", head)
 
+    def _check_upload(self, raw_name, raw_size):
+        """Verifiche comuni a controllo preliminare e caricamento: (nome, errore)."""
+        name = slugify(raw_name)
+        if not name:
+            return None, (HTTPStatus.BAD_REQUEST, "Nome non valido: usa lettere e numeri")
+        try:
+            size = int(raw_size)
+        except (TypeError, ValueError):
+            return None, (HTTPStatus.LENGTH_REQUIRED, "Dimensione del file mancante")
+        if size <= 0:
+            return None, (HTTPStatus.BAD_REQUEST, "Il file è vuoto")
+        if size > MAX_UPLOAD:
+            return None, (HTTPStatus.REQUEST_ENTITY_TOO_LARGE,
+                          "File troppo grande (max %d MB)" % (MAX_UPLOAD // 1048576))
+        return name, None
+
+    def _upload_check(self):
+        self._read_body(4096)
+        if not self._guard():
+            return
+        q = parse_qs(urlsplit(self.path).query)
+        name, err = self._check_upload(q.get("name", [""])[0], q.get("size", [""])[0])
+        if err:
+            return self._json(err[0], {"error": err[1]})
+        self._json(HTTPStatus.OK, {"name": name, "exists": audio_file(name) is not None})
+
     def _upload(self):
-        # Il corpo non letto va scartato chiudendo la connessione
+        # Un corpo non letto va scartato chiudendo la connessione. Il controllo preliminare
+        # (/admin/upload-check) fa sì che qui arrivino solo caricamenti già verificati.
         self.close_connection = True
         if not self._guard():
             return
         q = parse_qs(urlsplit(self.path).query)
-        name = slugify(q.get("name", [""])[0])
         overwrite = q.get("overwrite", ["0"])[0] == "1"
-        if not name:
-            return self._json(HTTPStatus.BAD_REQUEST, {"error": "Nome non valido"})
-        try:
-            length = int(self.headers.get("Content-Length", ""))
-        except ValueError:
-            return self._json(HTTPStatus.LENGTH_REQUIRED, {"error": "Dimensione mancante"})
-        if length <= 0:
-            return self._json(HTTPStatus.BAD_REQUEST, {"error": "File vuoto"})
-        if length > MAX_UPLOAD:
-            return self._json(HTTPStatus.REQUEST_ENTITY_TOO_LARGE,
-                              {"error": "File troppo grande (max %d MB)" % (MAX_UPLOAD // 1048576)})
+        name, err = self._check_upload(q.get("name", [""])[0], self.headers.get("Content-Length"))
+        if err:
+            self.log_message("upload rifiutato: %s", err[1])
+            return self._json(err[0], {"error": err[1]})
+        length = int(self.headers["Content-Length"])
         old = audio_file(name)
         if old and not overwrite:
+            self.log_message("upload rifiutato %s: esiste già", name)
             return self._json(HTTPStatus.CONFLICT, {"error": "Esiste già un audio con questo nome"})
 
         tmp = os.path.join(MP3_DIR, "%s.part-%s" % (name, secrets.token_hex(4)))
