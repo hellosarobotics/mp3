@@ -8,9 +8,9 @@ Pubblico:
   /health               "ok"
 
 Gestione (protetta da password):
-  /admin                elenco audio, caricamento, ascolto, QR, eliminazione
-  /admin/print/<nome>   pagina di stampa del QR
-  /admin/qr/<nome>.svg  QR in SVG
+  /gestione                elenco audio, caricamento, ascolto, QR, eliminazione
+  /gestione/stampa/<nome>   pagina di stampa del QR
+  /gestione/qr/<nome>.svg  QR in SVG
 
 Dipendenze: libreria standard + "qrcode" (pura Python) per generare i QR.
 
@@ -318,7 +318,7 @@ LOGIN = """<!DOCTYPE html>
 </style>
 </head>
 <body>
-<form method="post" action="/admin/login">
+<form method="post" action="/gestione/accesso">
   <h1>{{site}} · Audio QR</h1>
   <input type="password" name="password" placeholder="Password" autofocus required autocomplete="current-password">
   <p class="err">{{error}}</p>
@@ -371,7 +371,7 @@ DASHBOARD = """<!DOCTYPE html>
 <div class="wrap">
   <header>
     <h1>{{site}} · Audio QR</h1>
-    <form method="post" action="/admin/logout"><button class="btn">Esci</button></form>
+    <form method="post" action="/gestione/esci"><button class="btn">Esci</button></form>
   </header>
 
   <section class="card upload">
@@ -442,7 +442,7 @@ DASHBOARD = """<!DOCTYPE html>
     // così ogni rifiuto arriva come messaggio leggibile e non come connessione interrotta.
     let chk;
     try {
-      const r = await fetch("/admin/upload-check?name=" + encodeURIComponent(name) + "&size=" + f.size,
+      const r = await fetch("/gestione/verifica?name=" + encodeURIComponent(name) + "&size=" + f.size,
                             { method: "POST", headers: { "X-Requested-With": "fetch" }, cache: "no-store" });
       chk = await r.json().catch(() => ({ error: "Errore " + r.status }));
       if (!r.ok) return done(chk.error || "Errore " + r.status, true);
@@ -454,7 +454,7 @@ DASHBOARD = """<!DOCTYPE html>
       ow = 1;
     }
     const x = new XMLHttpRequest();
-    x.open("PUT", "/admin/upload?name=" + encodeURIComponent(name) + "&overwrite=" + ow);
+    x.open("PUT", "/gestione/carica?name=" + encodeURIComponent(name) + "&overwrite=" + ow);
     x.setRequestHeader("X-Requested-With", "fetch");
     x.setRequestHeader("Content-Type", "application/octet-stream");
     x.upload.onprogress = ev => { if (ev.lengthComputable) $("bar").style.width = (ev.loaded / ev.total * 100) + "%"; };
@@ -471,7 +471,7 @@ DASHBOARD = """<!DOCTYPE html>
 
   document.querySelectorAll("[data-del]").forEach(b => b.onclick = async () => {
     if (!confirm('Eliminare "' + b.dataset.del + '"?\\nI QR già stampati smetteranno di funzionare.')) return;
-    const r = await fetch("/admin/delete?name=" + encodeURIComponent(b.dataset.del),
+    const r = await fetch("/gestione/elimina?name=" + encodeURIComponent(b.dataset.del),
                           { method: "POST", headers: { "X-Requested-With": "fetch" } });
     if (r.ok) location.reload(); else alert(r.status === 401 ? "Sessione scaduta: ricarica la pagina" : "Errore " + r.status);
   });
@@ -488,15 +488,15 @@ DASHBOARD = """<!DOCTYPE html>
 
 ITEM = """
 <li class="card item">
-  <img class="qr" src="/admin/qr/{{q}}.svg" alt="QR code di {{title}}">
+  <img class="qr" src="/gestione/qr/{{q}}.svg" alt="QR code di {{title}}">
   <div class="info">
     <div class="t">{{title}}</div>
     <a class="url" href="{{url}}" target="_blank" rel="noopener">{{url}}</a>
     <div class="meta">{{fmt}} · {{size}} · caricato il {{date}}</div>
     <audio controls preload="none" src="/a/{{q}}{{ext}}"></audio>
     <div class="actions">
-      <a class="btn" href="/admin/print/{{q}}" target="_blank">Stampa QR</a>
-      <a class="btn" href="/admin/qr/{{q}}.svg" download="qr-{{name}}.svg">Scarica QR</a>
+      <a class="btn" href="/gestione/stampa/{{q}}" target="_blank">Stampa QR</a>
+      <a class="btn" href="/gestione/qr/{{q}}.svg" download="qr-{{name}}.svg">Scarica QR</a>
       <button class="btn" data-copy="{{url}}">Copia link</button>
       <button class="btn danger" data-del="{{name}}">Elimina</button>
     </div>
@@ -552,7 +552,7 @@ PRINT = """<!DOCTYPE html>
 <div class="sheet">
   <div class="site" contenteditable="true">{{site}}</div>
   <h1 contenteditable="true">{{title}}</h1>
-  <img class="qr" src="/admin/qr/{{q}}.svg" alt="QR code">
+  <img class="qr" src="/gestione/qr/{{q}}.svg" alt="QR code">
   <p class="cta" contenteditable="true">Inquadra il QR code per ascoltare</p>
   <div class="url">{{url}}</div>
 </div>
@@ -598,26 +598,26 @@ class Handler(BaseHTTPRequestHandler):
                 stem, ext = os.path.splitext(path[3:])
                 if ext in AUDIO_TYPES:
                     return self._audio(stem, head)
-            if path in ("/admin", "/admin/"):
-                return self._dashboard(head) if self._authed() else self._redirect("/admin/login")
-            if path == "/admin/login":
+            if path in ("/gestione", "/gestione/"):
+                return self._dashboard(head) if self._authed() else self._redirect("/gestione/accesso")
+            if path == "/gestione/accesso":
                 if self._authed():
-                    return self._redirect("/admin")
+                    return self._redirect("/gestione")
                 return self._login_page("", head)
-            if path.startswith("/admin/qr/") and path.endswith(".svg"):
-                return self._qr(path[10:-4], head)
-            if path.startswith("/admin/print/"):
-                return self._print(path[13:].strip("/"), head)
+            if path.startswith("/gestione/qr/") and path.endswith(".svg"):
+                return self._qr(path[len("/gestione/qr/"):-4], head)
+            if path.startswith("/gestione/stampa/"):
+                return self._print(path[len("/gestione/stampa/"):].strip("/"), head)
         elif method == "POST":
-            if path == "/admin/login":
+            if path == "/gestione/accesso":
                 return self._login()
-            if path == "/admin/logout":
+            if path == "/gestione/esci":
                 return self._logout()
-            if path == "/admin/delete":
+            if path == "/gestione/elimina":
                 return self._delete()
-            if path == "/admin/upload-check":
+            if path == "/gestione/verifica":
                 return self._upload_check()
-        elif method == "PUT" and path == "/admin/upload":
+        elif method == "PUT" and path == "/gestione/carica":
             return self._upload()
 
         self._send(HTTPStatus.NOT_FOUND, NOT_FOUND, "text/html", head)
@@ -733,11 +733,11 @@ class Handler(BaseHTTPRequestHandler):
 
         with LOGIN_LOCK:
             LOGIN_FAILS.pop(ip, None)
-        self._redirect("/admin", cookie=self._cookie(make_session(), SESSION_SECONDS))
+        self._redirect("/gestione", cookie=self._cookie(make_session(), SESSION_SECONDS))
 
     def _logout(self):
         self._read_body(4096)
-        self._redirect("/admin/login", cookie=self._cookie("", 0))
+        self._redirect("/gestione/accesso", cookie=self._cookie("", 0))
 
     def _cookie(self, value, max_age):
         c = "%s=%s; Path=/; Max-Age=%d; HttpOnly; SameSite=Lax" % (COOKIE, value, max_age)
@@ -779,7 +779,7 @@ class Handler(BaseHTTPRequestHandler):
 
     def _print(self, name, head):
         if not self._authed():
-            return self._redirect("/admin/login")
+            return self._redirect("/gestione/accesso")
         if not audio_file(name):
             return self._send(HTTPStatus.NOT_FOUND, NOT_FOUND, "text/html", head)
         body = render(PRINT, q=quote(name), title=html.escape(pretty_title(name)),
@@ -814,7 +814,7 @@ class Handler(BaseHTTPRequestHandler):
 
     def _upload(self):
         # Un corpo non letto va scartato chiudendo la connessione. Il controllo preliminare
-        # (/admin/upload-check) fa sì che qui arrivino solo caricamenti già verificati.
+        # (/gestione/verifica) fa sì che qui arrivino solo caricamenti già verificati.
         self.close_connection = True
         if not self._guard():
             return
@@ -943,7 +943,7 @@ def main():
     if not os.environ.get("SECRET_KEY"):
         print("ATTENZIONE: SECRET_KEY non impostata, le sessioni scadranno a ogni riavvio", flush=True)
     if not ADMIN_PASSWORD_HASH:
-        print("ATTENZIONE: ADMIN_PASSWORD_HASH non impostata, l'area /admin è disattivata", flush=True)
+        print("ATTENZIONE: ADMIN_PASSWORD_HASH non impostata, l'area di gestione è disattivata", flush=True)
     if qrcode is None:
         print("ATTENZIONE: libreria qrcode non installata, i QR non verranno generati", flush=True)
 

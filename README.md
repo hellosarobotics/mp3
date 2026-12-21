@@ -24,7 +24,7 @@ Occupa poche decine di MB di RAM.
    git clone https://github.com/hellosarobotics/mp3.git && cd mp3 && sudo bash install.sh
    ```
 3. Lo script chiede la password dell'area di gestione e un'email per il certificato HTTPS.
-4. Apri **https://mp3.sa-robotics.com/admin**.
+4. Apri **https://mp3.sa-robotics.com/gestione**.
 
 L'installer:
 - installa Python e certbot; usa il nginx già presente aggiungendo solo un nuovo sito
@@ -65,7 +65,7 @@ pip install qrcode
 printf 'unapassword' | python app.py --hash-password     # copia il risultato
 ADMIN_PASSWORD_HASH=... python app.py
 ```
-Apri http://127.0.0.1:8090/admin
+Apri http://127.0.0.1:8090/gestione
 
 ## Sicurezza
 

@@ -237,6 +237,6 @@ fi
 
 echo
 c_ok "Fatto!"
-echo "   Gestione:  https://$DOMAIN/admin"
+echo "   Gestione:  https://$DOMAIN/gestione"
 echo "   Audio in:  $AUDIO_DIR"
 echo "   Log:       journalctl -u $SERVICE -f"
