@@ -3,8 +3,8 @@
 Riproduttore MP3 via QR code, con area di gestione.
 
 Pubblico:
-  /p/<nome>             pagina player per <nome>.mp3   (è l'URL contenuto nel QR)
-  /a/<nome>.mp3         audio in streaming (con Range, necessario per iPhone/Safari)
+  /p/<nome>             pagina player per l'audio <nome>   (è l'URL contenuto nel QR)
+  /a/<nome>.<ext>       audio mp3/m4a/wav in streaming (con Range, necessario per iPhone/Safari)
   /health               "ok"
 
 Gestione (protetta da password):
@@ -78,19 +78,24 @@ def render(tpl, **kw):
     return tpl
 
 
-def mp3_path(name):
-    """Percorso sicuro di <MP3_DIR>/<name>.mp3 se esiste, altrimenti None."""
+# Formati accettati: tutti riprodotti nativamente dai browser di iPhone, Android e PC
+AUDIO_TYPES = {".mp3": "audio/mpeg", ".m4a": "audio/mp4", ".wav": "audio/wav"}
+
+
+def audio_file(name):
+    """(percorso, estensione) dell'audio <name> se esiste, altrimenti None."""
     if not NAME_RE.match(name) or ".." in name:
         return None
-    path = os.path.join(MP3_DIR, name + ".mp3")
-    if os.path.dirname(os.path.abspath(path)) != MP3_DIR or not os.path.isfile(path):
-        return None
-    return path
+    for ext in AUDIO_TYPES:
+        path = os.path.join(MP3_DIR, name + ext)
+        if os.path.dirname(os.path.abspath(path)) == MP3_DIR and os.path.isfile(path):
+            return path, ext
+    return None
 
 
 def slugify(text):
     text = unicodedata.normalize("NFKD", text).encode("ascii", "ignore").decode()
-    text = re.sub(r"\.mp3$", "", text.strip().lower())
+    text = re.sub(r"\.[a-z0-9]{2,4}$", "", text.strip().lower())  # toglie l'estensione
     return re.sub(r"[^a-z0-9]+", "-", text).strip("-")[:80]
 
 
@@ -101,10 +106,11 @@ def pretty_title(name):
 def list_audio():
     items = []
     for f in os.listdir(MP3_DIR):
-        if f.endswith(".mp3") and NAME_RE.match(f[:-4]):
+        stem, ext = os.path.splitext(f)
+        if ext in AUDIO_TYPES and NAME_RE.match(stem):
             st = os.stat(os.path.join(MP3_DIR, f))
-            items.append((f[:-4], st.st_size, st.st_mtime))
-    return sorted(items, key=lambda x: x[2], reverse=True)
+            items.append((stem, ext, st.st_size, st.st_mtime))
+    return sorted(items, key=lambda x: x[3], reverse=True)
 
 
 def fmt_size(n):
@@ -115,9 +121,14 @@ def fmt_size(n):
     return "%.1f MB" % (n / 1024 / 1024)
 
 
+SUPPORTED_FORMATS = (
+    (lambda h: h[:4] == b"RIFF" and h[8:12] == b"WAVE", ".wav"),
+    # M4A/AAC (memo vocali, registrazioni del telefono); esclusi i 3GP che usano codec AMR
+    (lambda h: h[4:8] == b"ftyp" and h[8:10] != b"3g", ".m4a"),
+)
+
 OTHER_FORMATS = (
-    (lambda h: h[:4] == b"RIFF" and h[8:12] == b"WAVE", "WAV"),
-    (lambda h: h[4:8] == b"ftyp", "M4A/MP4 (AAC)"),
+    (lambda h: h[4:8] == b"ftyp", "3GP"),
     (lambda h: h[:4] == b"OggS", "OGG"),
     (lambda h: h[:4] == b"fLaC", "FLAC"),
     (lambda h: h[:4] == b"FORM", "AIFF"),
@@ -136,19 +147,22 @@ def _mpeg_frame(b):
 
 
 def detect_audio(head):
-    """'mp3' se il file è un mp3, altrimenti il nome del formato riconosciuto o None."""
+    """(estensione, None) se il formato è accettato, (None, nome formato o None) altrimenti."""
     if head[:3] == b"ID3":
-        return "mp3"
+        return ".mp3", None
+    for test, ext in SUPPORTED_FORMATS:
+        if test(head):
+            return ext, None
     for test, fmt in OTHER_FORMATS:
         if test(head):
-            return fmt
+            return None, fmt
     # frame MPEG, anche dopo eventuali byte spuri iniziali (capita con alcuni programmi)
     i = head.find(b"\xff")
     while 0 <= i <= len(head) - 4:
         if _mpeg_frame(head[i:i + 4]):
-            return "mp3"
+            return ".mp3", None
         i = head.find(b"\xff", i + 1)
-    return None
+    return None, None
 
 
 def hash_password(pw):
@@ -364,8 +378,8 @@ DASHBOARD = """<!DOCTYPE html>
     <h2>Carica un nuovo audio</h2>
     <form id="up">
       <label class="drop" id="drop">
-        <input type="file" id="file" accept=".mp3,audio/mpeg">
-        <span id="dropTxt">Trascina qui un file .mp3 oppure clicca per sceglierlo</span>
+        <input type="file" id="file" accept=".mp3,.m4a,.wav,audio/mpeg,audio/mp4,audio/x-m4a,audio/wav">
+        <span id="dropTxt">Trascina qui un file audio (mp3, m4a, wav) oppure clicca per sceglierlo</span>
       </label>
       <div class="row">
         <label for="name">Nome nel link</label>
@@ -386,7 +400,7 @@ DASHBOARD = """<!DOCTYPE html>
   const MAX = {{max_bytes}}, PUBLIC = {{public_json}};
   const $ = id => document.getElementById(id);
   const slug = s => s.normalize("NFKD").replace(/[\\u0300-\\u036f]/g, "").toLowerCase().trim()
-                     .replace(/\\.mp3$/, "").replace(/[^a-z0-9]+/g, "-").replace(/^-+|-+$/g, "").slice(0, 80);
+                     .replace(/\\.[a-z0-9]{2,4}$/, "").replace(/[^a-z0-9]+/g, "-").replace(/^-+|-+$/g, "").slice(0, 80);
   const msg = (t, err) => { $("msg").textContent = t; $("msg").className = "msg" + (err ? " err" : ""); };
   const preview = () => { $("preview").textContent = PUBLIC + "/p/" + (slug($("name").value) || "…"); };
 
@@ -409,7 +423,7 @@ DASHBOARD = """<!DOCTYPE html>
   $("up").onsubmit = e => {
     e.preventDefault();
     const f = $("file").files[0];
-    if (!f) return msg("Scegli prima un file .mp3", true);
+    if (!f) return msg("Scegli prima un file audio", true);
     const name = slug($("name").value || f.name);
     if (!name) return msg("Inserisci un nome valido (lettere e numeri)", true);
     if (f.size > MAX) return msg("File troppo grande (max {{max_mb}} MB)", true);
@@ -421,7 +435,7 @@ DASHBOARD = """<!DOCTYPE html>
     const x = new XMLHttpRequest();
     x.open("PUT", "/admin/upload?name=" + encodeURIComponent(name) + "&overwrite=" + ow);
     x.setRequestHeader("X-Requested-With", "fetch");
-    x.setRequestHeader("Content-Type", "audio/mpeg");
+    x.setRequestHeader("Content-Type", "application/octet-stream");
     x.upload.onprogress = ev => { if (ev.lengthComputable) $("bar").style.width = (ev.loaded / ev.total * 100) + "%"; };
     x.onload = () => {
       if (x.status === 200) return location.reload();
@@ -457,8 +471,8 @@ ITEM = """
   <div class="info">
     <div class="t">{{title}}</div>
     <a class="url" href="{{url}}" target="_blank" rel="noopener">{{url}}</a>
-    <div class="meta">{{size}} · caricato il {{date}}</div>
-    <audio controls preload="none" src="/a/{{q}}.mp3"></audio>
+    <div class="meta">{{fmt}} · {{size}} · caricato il {{date}}</div>
+    <audio controls preload="none" src="/a/{{q}}{{ext}}"></audio>
     <div class="actions">
       <a class="btn" href="/admin/print/{{q}}" target="_blank">Stampa QR</a>
       <a class="btn" href="/admin/qr/{{q}}.svg" download="qr-{{name}}.svg">Scarica QR</a>
@@ -559,8 +573,10 @@ class Handler(BaseHTTPRequestHandler):
                 return self._send(HTTPStatus.OK, "ok", "text/plain", head)
             if path.startswith("/p/"):
                 return self._player(path[3:].strip("/"), head)
-            if path.startswith("/a/") and path.endswith(".mp3"):
-                return self._audio(path[3:-4], head)
+            if path.startswith("/a/"):
+                stem, ext = os.path.splitext(path[3:])
+                if ext in AUDIO_TYPES:
+                    return self._audio(stem, head)
             if path in ("/admin", "/admin/"):
                 return self._dashboard(head) if self._authed() else self._redirect("/admin/login")
             if path == "/admin/login":
@@ -585,16 +601,18 @@ class Handler(BaseHTTPRequestHandler):
 
     # --- pagine pubbliche -------------------------------------------------
     def _player(self, name, head):
-        if not mp3_path(name):
+        found = audio_file(name)
+        if not found:
             return self._send(HTTPStatus.NOT_FOUND, NOT_FOUND, "text/html", head)
         body = render(PLAYER, title=html.escape(pretty_title(name)), site=html.escape(SITE_NAME),
-                      src="../a/" + quote(name) + ".mp3")
+                      src="../a/" + quote(name) + found[1])
         self._send(HTTPStatus.OK, body, "text/html", head, cache="no-cache")
 
     def _audio(self, name, head):
-        path = mp3_path(name)
-        if not path:
+        found = audio_file(name)
+        if not found:
             return self._send(HTTPStatus.NOT_FOUND, "not found", "text/plain", head)
+        path, ext = found
 
         size = os.path.getsize(path)
         start, end = 0, size - 1
@@ -617,7 +635,7 @@ class Handler(BaseHTTPRequestHandler):
 
         length = end - start + 1
         self.send_response(status)
-        self.send_header("Content-Type", "audio/mpeg")
+        self.send_header("Content-Type", AUDIO_TYPES[ext])
         self.send_header("Accept-Ranges", "bytes")
         self.send_header("Content-Length", str(length))
         # no-cache: se l'audio viene sostituito, il QR riproduce subito la versione nuova
@@ -712,10 +730,11 @@ class Handler(BaseHTTPRequestHandler):
         base = self._public_base()
         files = list_audio()
         rows = []
-        for name, size, mtime in files:
+        for name, ext, size, mtime in files:
             rows.append(render(
                 ITEM, q=quote(name), name=html.escape(name), title=html.escape(pretty_title(name)),
-                url=html.escape(base + "/p/" + quote(name)), size=fmt_size(size),
+                url=html.escape(base + "/p/" + quote(name)), size=fmt_size(size), ext=ext,
+                fmt=ext[1:].upper(),
                 date=time.strftime("%d/%m/%Y %H:%M", time.localtime(mtime))))
         body = render(
             DASHBOARD, site=html.escape(SITE_NAME), public=html.escape(base),
@@ -728,7 +747,7 @@ class Handler(BaseHTTPRequestHandler):
     def _qr(self, name, head):
         if not self._authed():
             return self._send(HTTPStatus.UNAUTHORIZED, "login richiesto", "text/plain", head)
-        if not mp3_path(name):
+        if not audio_file(name):
             return self._send(HTTPStatus.NOT_FOUND, "not found", "text/plain", head)
         if qrcode is None:
             return self._send(HTTPStatus.SERVICE_UNAVAILABLE, "libreria qrcode mancante", "text/plain", head)
@@ -738,7 +757,7 @@ class Handler(BaseHTTPRequestHandler):
     def _print(self, name, head):
         if not self._authed():
             return self._redirect("/admin/login")
-        if not mp3_path(name):
+        if not audio_file(name):
             return self._send(HTTPStatus.NOT_FOUND, NOT_FOUND, "text/html", head)
         body = render(PRINT, q=quote(name), title=html.escape(pretty_title(name)),
                       site=html.escape(SITE_NAME), url=html.escape(self._public_base() + "/p/" + quote(name)))
@@ -763,11 +782,11 @@ class Handler(BaseHTTPRequestHandler):
         if length > MAX_UPLOAD:
             return self._json(HTTPStatus.REQUEST_ENTITY_TOO_LARGE,
                               {"error": "File troppo grande (max %d MB)" % (MAX_UPLOAD // 1048576)})
-        dest = os.path.join(MP3_DIR, name + ".mp3")
-        if os.path.exists(dest) and not overwrite:
+        old = audio_file(name)
+        if old and not overwrite:
             return self._json(HTTPStatus.CONFLICT, {"error": "Esiste già un audio con questo nome"})
 
-        tmp = "%s.part-%s" % (dest, secrets.token_hex(4))
+        tmp = os.path.join(MP3_DIR, "%s.part-%s" % (name, secrets.token_hex(4)))
         try:
             with open(tmp, "wb") as f:
                 remaining, head = length, b""
@@ -782,22 +801,25 @@ class Handler(BaseHTTPRequestHandler):
             if remaining:
                 os.remove(tmp)
                 return self._json(HTTPStatus.BAD_REQUEST, {"error": "Caricamento interrotto"})
-            fmt = detect_audio(head)
-            if fmt != "mp3":
+            ext, other = detect_audio(head)
+            if not ext:
                 os.remove(tmp)
-                self.log_message("upload rifiutato %s: formato %s, primi byte %s", name, fmt, head[:16].hex(" "))
-                if fmt:
-                    err = ("Il file è in formato %s, non mp3 (anche se l'estensione è .mp3). "
-                           "Convertilo in mp3, ad esempio con Audacity, e ricaricalo." % fmt)
+                self.log_message("upload rifiutato %s: formato %s, primi byte %s", name, other, head[:16].hex(" "))
+                if other:
+                    err = ("Il formato %s non è supportato da tutti i telefoni. "
+                           "Convertilo in mp3 (ad esempio con Audacity) e ricaricalo." % other)
                 else:
-                    err = "Formato audio non riconosciuto: il file non sembra un mp3."
+                    err = "Formato audio non riconosciuto. Sono accettati mp3, m4a e wav."
                 return self._json(HTTPStatus.UNSUPPORTED_MEDIA_TYPE, {"error": err})
-            os.replace(tmp, dest)
+            os.replace(tmp, os.path.join(MP3_DIR, name + ext))
+            # se l'audio sostituito aveva un altro formato, rimuove il vecchio file
+            if old and old[1] != ext:
+                os.remove(old[0])
         except OSError as e:
             if os.path.exists(tmp):
                 os.remove(tmp)
             return self._json(HTTPStatus.INTERNAL_SERVER_ERROR, {"error": "Errore di scrittura: %s" % e.strerror})
-        self.log_message("upload %s (%d byte)", name, length)
+        self.log_message("upload %s%s (%d byte)", name, ext, length)
         self._json(HTTPStatus.OK, {"name": name, "url": self._public_base() + "/p/" + name})
 
     def _delete(self):
@@ -805,10 +827,10 @@ class Handler(BaseHTTPRequestHandler):
         if not self._guard():
             return
         name = parse_qs(urlsplit(self.path).query).get("name", [""])[0]
-        path = mp3_path(name)
-        if not path:
+        found = audio_file(name)
+        if not found:
             return self._json(HTTPStatus.NOT_FOUND, {"error": "Non trovato"})
-        os.remove(path)
+        os.remove(found[0])
         self.log_message("delete %s", name)
         self._json(HTTPStatus.OK, {"ok": True})
 
