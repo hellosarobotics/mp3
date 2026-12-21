@@ -115,8 +115,40 @@ def fmt_size(n):
     return "%.1f MB" % (n / 1024 / 1024)
 
 
-def looks_like_mp3(head):
-    return head[:3] == b"ID3" or (len(head) > 1 and head[0] == 0xFF and (head[1] & 0xE0) == 0xE0)
+OTHER_FORMATS = (
+    (lambda h: h[:4] == b"RIFF" and h[8:12] == b"WAVE", "WAV"),
+    (lambda h: h[4:8] == b"ftyp", "M4A/MP4 (AAC)"),
+    (lambda h: h[:4] == b"OggS", "OGG"),
+    (lambda h: h[:4] == b"fLaC", "FLAC"),
+    (lambda h: h[:4] == b"FORM", "AIFF"),
+    (lambda h: h[:4] == b"\x30\x26\xb2\x75", "WMA"),
+    (lambda h: h[:4] == b"\x1a\x45\xdf\xa3", "WebM/MKV"),
+)
+
+
+def _mpeg_frame(b):
+    """True se 4 byte sono un'intestazione valida di frame MPEG audio."""
+    return (b[0] == 0xFF and (b[1] & 0xE0) == 0xE0
+            and ((b[1] >> 3) & 3) != 1      # versione riservata
+            and ((b[1] >> 1) & 3) != 0      # layer riservato
+            and (b[2] >> 4) != 15           # bitrate non valido
+            and ((b[2] >> 2) & 3) != 3)     # frequenza riservata
+
+
+def detect_audio(head):
+    """'mp3' se il file è un mp3, altrimenti il nome del formato riconosciuto o None."""
+    if head[:3] == b"ID3":
+        return "mp3"
+    for test, fmt in OTHER_FORMATS:
+        if test(head):
+            return fmt
+    # frame MPEG, anche dopo eventuali byte spuri iniziali (capita con alcuni programmi)
+    i = head.find(b"\xff")
+    while 0 <= i <= len(head) - 4:
+        if _mpeg_frame(head[i:i + 4]):
+            return "mp3"
+        i = head.find(b"\xff", i + 1)
+    return None
 
 
 def hash_password(pw):
@@ -738,21 +770,28 @@ class Handler(BaseHTTPRequestHandler):
         tmp = "%s.part-%s" % (dest, secrets.token_hex(4))
         try:
             with open(tmp, "wb") as f:
-                remaining, first = length, b""
+                remaining, head = length, b""
                 while remaining > 0:
                     data = self.rfile.read(min(CHUNK, remaining))
                     if not data:
                         break
-                    if not first:
-                        first = data[:4]
+                    if len(head) < 65536:
+                        head += data[:65536 - len(head)]
                     f.write(data)
                     remaining -= len(data)
             if remaining:
                 os.remove(tmp)
                 return self._json(HTTPStatus.BAD_REQUEST, {"error": "Caricamento interrotto"})
-            if not looks_like_mp3(first):
+            fmt = detect_audio(head)
+            if fmt != "mp3":
                 os.remove(tmp)
-                return self._json(HTTPStatus.UNSUPPORTED_MEDIA_TYPE, {"error": "Il file non sembra un mp3"})
+                self.log_message("upload rifiutato %s: formato %s, primi byte %s", name, fmt, head[:16].hex(" "))
+                if fmt:
+                    err = ("Il file è in formato %s, non mp3 (anche se l'estensione è .mp3). "
+                           "Convertilo in mp3, ad esempio con Audacity, e ricaricalo." % fmt)
+                else:
+                    err = "Formato audio non riconosciuto: il file non sembra un mp3."
+                return self._json(HTTPStatus.UNSUPPORTED_MEDIA_TYPE, {"error": err})
             os.replace(tmp, dest)
         except OSError as e:
             if os.path.exists(tmp):
