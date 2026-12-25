@@ -49,16 +49,28 @@ systemctl restart mp3player         # riavvio
   (un memo vocale m4a rinominato .mp3 viene accettato). OGG, FLAC, WMA ecc. vanno convertiti in mp3.
 - **Sostituisci**: carica un file con lo stesso nome e conferma: il QR già stampato resta valido.
 - **Modifica titolo**: cambia il titolo senza toccare link e QR.
+- **Aggiungi testo / Testo ✓**: testo che scorre durante l'ascolto, con il verso corrente evidenziato.
+  Si carica un file `.lrc`, `.srt` o `.txt`, oppure si scrive il testo e si segnano i tempi ascoltando l'audio.
+  Sostituendo l'audio il testo resta: se la durata cambia, va risincronizzato.
 - **Stampa QR**: apre un foglio A4 con titolo e testo modificabili e tre dimensioni del QR.
 - **Scarica QR**: file SVG vettoriale, adatto alla tipografia.
-- **Elimina**: rimuove l'audio; i QR già stampati per quel nome mostreranno "Contenuto non disponibile".
+- **Elimina**: rimuove l'audio e il suo testo; i QR già stampati per quel nome mostreranno "Contenuto non disponibile".
+
+## Testo automatico con Whisper (sul PC)
+
+```bash
+uv run trascrivi.py audio/canzone.m4a
+```
+Crea `audio/canzone.lrc`, da rileggere e poi caricare con il pulsante **Aggiungi testo**. Se il file contiene
+un video (es. registrazioni OBS) crea anche `canzone-solo-audio.m4a`, molto più leggero: è quello da pubblicare.
+Il primo avvio scarica il modello (1,6 GB). Sul cantato Whisper sbaglia qualche parola: controlla sempre il testo.
 
 ## File sul server
 
 | Percorso | Contenuto |
 |---|---|
 | `/opt/mp3player/app.py` | applicazione |
-| `/var/lib/mp3player/audio/` | i file audio e `titoli.json` (da includere nei backup) |
+| `/var/lib/mp3player/audio/` | i file audio, i testi `.lrc` e `titoli.json` (da includere nei backup) |
 | `/etc/mp3player.env` | configurazione (dominio, password cifrata, limite upload 100 MB) |
 
 ## Prova in locale

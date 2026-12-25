@@ -11,6 +11,7 @@ Gestione (protetta da password):
   /gestione                elenco audio, caricamento, ascolto, QR, eliminazione
   /gestione/stampa/<nome>   pagina di stampa del QR
   /gestione/qr/<nome>.svg  QR in SVG
+  /gestione/testo/<nome>   testo sincronizzato (formato LRC)
 
 Dipendenze: libreria standard + "qrcode" (pura Python) per generare i QR.
 
@@ -135,6 +136,75 @@ def set_title(name, title):
 def get_title(name, titles=None):
     titles = load_titles() if titles is None else titles
     return titles.get(name) or pretty_title(name)
+
+
+# Testo sincronizzato: <nome>.lrc accanto all'audio, una riga per verso "[mm:ss.cc] testo"
+LRC_TAG = re.compile(r"\[(\d{1,3}):(\d{1,2})(?:[.:](\d{1,3}))?\]")
+LRC_META = re.compile(r"^\[[a-zA-Z#]+:.*\]$")
+SRT_TIME = re.compile(r"(\d+):(\d+):(\d+)[,.](\d+)\s*-->")
+MAX_LYRICS = 200 * 1024
+
+
+def lyrics_path(name):
+    return os.path.join(MP3_DIR, name + ".lrc")
+
+
+def load_lyrics(name):
+    try:
+        with open(lyrics_path(name), encoding="utf-8") as f:
+            return f.read()
+    except (OSError, ValueError):
+        return ""
+
+
+def save_lyrics(name, text):
+    """Salva il testo (convertendo l'SRT in LRC), o lo rimuove se vuoto. Restituisce il testo salvato."""
+    text = text.lstrip("\ufeff").replace("\r\n", "\n").replace("\r", "\n").strip()
+    if SRT_TIME.search(text):
+        text = srt_to_lrc(text)
+    path = lyrics_path(name)
+    if not text:
+        if os.path.exists(path):
+            os.remove(path)
+        return ""
+    tmp = "%s.part-%s" % (path, secrets.token_hex(4))
+    with open(tmp, "w", encoding="utf-8", newline="\n") as f:
+        f.write(text + "\n")
+    os.replace(tmp, path)
+    return text
+
+
+def srt_to_lrc(text):
+    out = []
+    for block in re.split(r"\n\s*\n", text):
+        rows = block.strip().split("\n")
+        for i, row in enumerate(rows):
+            m = SRT_TIME.search(row)
+            if m:
+                h, mi, sec, frac = m.groups()
+                words = re.sub(r"<[^>]+>", "", " ".join(rows[i + 1:])).strip()
+                out.append("[%02d:%02d.%s] %s" % (int(h) * 60 + int(mi), int(sec), frac[:2].ljust(2, "0"), words))
+                break
+    return "\n".join(out)
+
+
+def parse_lyrics(text):
+    """[[secondi, riga], ...] in ordine di tempo; secondi è None per le righe senza tempo."""
+    rows, last = [], 0.0
+    for raw in text.split("\n"):
+        raw = raw.strip()
+        if not raw or LRC_META.match(raw):
+            continue
+        times = [int(m) * 60 + int(s) + (float("0." + f) if f else 0) for m, s, f in LRC_TAG.findall(raw)]
+        line = LRC_TAG.sub("", raw).strip()
+        for t in times:
+            rows.append((t, [round(t, 2), line]))
+        if times:
+            last = times[-1]
+        elif line:
+            rows.append((last, [None, line]))   # resta dopo la riga che la precede
+    rows.sort(key=lambda r: r[0])
+    return [r[1] for r in rows]
 
 
 def list_audio():
@@ -264,7 +334,7 @@ BASE_CSS = """
          border: 1px solid #334155; background: #0b1222; color: #e2e8f0; font: inherit; }
 """
 
-PLAYER = """<!DOCTYPE html>
+PLAYER = r"""<!DOCTYPE html>
 <html lang="it">
 <head>
 <meta charset="utf-8">
@@ -273,56 +343,169 @@ PLAYER = """<!DOCTYPE html>
 <style>
   :root { color-scheme: dark; }
   * { box-sizing: border-box; }
-  body { margin: 0; min-height: 100vh; display: flex; align-items: center; justify-content: center;
+  body { margin: 0; min-height: 100vh; min-height: 100dvh; display: flex; align-items: center; justify-content: center;
          font-family: system-ui, -apple-system, "Segoe UI", Roboto, sans-serif;
          background: #0f172a; color: #e2e8f0; padding: 24px; }
   .card { width: 100%; max-width: 420px; text-align: center; }
   .site { font-size: 13px; letter-spacing: .12em; text-transform: uppercase; color: #94a3b8; }
   h1 { font-size: 22px; font-weight: 600; margin: 10px 0 32px; word-break: break-word; }
+  .controls { display: flex; flex-direction: column; align-items: center; }
   #btn { width: 120px; height: 120px; border-radius: 50%; border: 0; cursor: pointer;
          background: #38bdf8; color: #0f172a; display: inline-flex; align-items: center; justify-content: center;
          box-shadow: 0 10px 30px rgba(56,189,248,.35); transition: transform .1s; }
   #btn:active { transform: scale(.96); }
-  #btn svg { width: 48px; height: 48px; fill: currentColor; }
-  .bar { margin: 32px 0 8px; height: 6px; border-radius: 3px; background: #1e293b; cursor: pointer; }
+  #btn svg { width: 40%; height: 40%; fill: currentColor; }
+  /* Area di tocco alta 36px attorno a una barra sottile: si trascina bene col dito */
+  .bar { width: 100%; height: 36px; margin-top: 18px; display: flex; align-items: center; cursor: pointer;
+         touch-action: none; user-select: none; -webkit-user-select: none; }
+  .track { position: relative; width: 100%; height: 6px; border-radius: 3px; background: #1e293b; }
   .fill { height: 100%; width: 0; border-radius: 3px; background: #38bdf8; }
-  .time { display: flex; justify-content: space-between; font-size: 13px; color: #94a3b8;
+  .knob { position: absolute; top: 50%; left: 0; width: 16px; height: 16px; margin: -8px 0 0 -8px;
+          border-radius: 50%; background: #e2e8f0; transition: transform .1s; }
+  .bar.drag .knob { transform: scale(1.4); }
+  .time { width: 100%; display: flex; justify-content: space-between; font-size: 13px; color: #94a3b8;
           font-variant-numeric: tabular-nums; }
+
+  /* Con il testo: titolo in alto, testo al centro, comandi in basso */
+  #lyrics { display: none; }
+  .has-lyrics { padding: 20px 20px max(16px, env(safe-area-inset-bottom)); }
+  .has-lyrics .card { max-width: 560px; height: calc(100vh - 40px); height: calc(100dvh - 40px);
+                      display: flex; flex-direction: column; }
+  .has-lyrics h1 { font-size: 18px; margin: 4px 0 8px; }
+  .has-lyrics #lyrics { display: block; flex: 1; min-height: 0; overflow-y: auto; position: relative; text-align: left;
+         scrollbar-width: none; overscroll-behavior: contain;
+         -webkit-mask-image: linear-gradient(transparent, #000 12%, #000 85%, transparent);
+         mask-image: linear-gradient(transparent, #000 12%, #000 85%, transparent); }
+  #lyrics::-webkit-scrollbar { display: none; }
+  #lyrics::before, #lyrics::after { content: ""; display: block; height: 40%; }
+  #lyrics p { margin: 0; padding: 9px 4px; font-size: 25px; line-height: 1.25; font-weight: 700; color: #64748b;
+              overflow-wrap: anywhere; transition: color .25s; }
+  #lyrics p[data-t] { cursor: pointer; }
+  #lyrics p.on { color: #fff; }
+  #lyrics.plain::before, #lyrics.plain::after { height: 12%; }
+  #lyrics.plain p { color: #cbd5e1; font-size: 20px; font-weight: 500; }
+  .has-lyrics .bar { order: 1; margin-top: 4px; }
+  .has-lyrics .time { order: 2; }
+  .has-lyrics #btn { order: 3; width: 68px; height: 68px; margin-top: 2px; }
 </style>
 </head>
 <body>
 <main class="card">
   <div class="site">{{site}}</div>
   <h1>{{title}}</h1>
-  <button id="btn" aria-label="Riproduci">
-    <svg id="ico" viewBox="0 0 24 24"><path d="M8 5v14l11-7z"/></svg>
-  </button>
-  <div class="bar" id="bar"><div class="fill" id="fill"></div></div>
-  <div class="time"><span id="cur">0:00</span><span id="dur">--:--</span></div>
+  <div id="lyrics"></div>
+  <div class="controls">
+    <button id="btn" aria-label="Riproduci">
+      <svg id="ico" viewBox="0 0 24 24"><path d="M8 5v14l11-7z"/></svg>
+    </button>
+    <div class="bar" id="bar" role="slider" tabindex="0" aria-label="Posizione" aria-valuemin="0" aria-valuenow="0">
+      <div class="track"><div class="fill" id="fill"></div><div class="knob" id="knob"></div></div>
+    </div>
+    <div class="time"><span id="cur">0:00</span><span id="dur">--:--</span></div>
+  </div>
   <audio id="au" src="{{src}}" preload="metadata"></audio>
 </main>
 <script>
-  const au = document.getElementById("au"), btn = document.getElementById("btn"),
-        ico = document.getElementById("ico"), fill = document.getElementById("fill"),
-        bar = document.getElementById("bar");
+  const LYRICS = {{lyrics}};   // [[secondi o null, "riga"], ...]
+  const $ = id => document.getElementById(id);
+  const au = $("au"), btn = $("btn"), ico = $("ico"), bar = $("bar"), box = $("lyrics");
   const PLAY = '<path d="M8 5v14l11-7z"/>', PAUSE = '<path d="M6 5h4v14H6zM14 5h4v14h-4z"/>';
   const fmt = s => isFinite(s) ? Math.floor(s / 60) + ":" + String(Math.floor(s % 60)).padStart(2, "0") : "--:--";
+
+  // --- testo sincronizzato ---
+  const timed = [];
+  for (const [t, text] of LYRICS) {
+    const p = document.createElement("p");
+    p.textContent = text || "♪";
+    if (t !== null) {
+      p.dataset.t = t;
+      p.onclick = () => { seek(t); freeUntil = 0; follow(true); };
+      timed.push({ t, p });
+    }
+    box.append(p);
+  }
+  if (LYRICS.length) document.body.classList.add("has-lyrics");
+  if (!timed.length) box.classList.add("plain");
+
+  let active = -1, freeUntil = 0;
+  const calm = matchMedia("(prefers-reduced-motion: reduce)");
+  function follow(force) {
+    if (!timed.length) return;
+    let i = timed.length - 1;
+    while (i >= 0 && timed[i].t > au.currentTime + 0.15) i--;
+    const late = freeUntil && Date.now() > freeUntil;   // riprende dopo lo scorrimento a mano
+    if (i === active && !force && !late) return;
+    if (i !== active) {
+      if (active >= 0) timed[active].p.classList.remove("on");
+      if (i >= 0) timed[i].p.classList.add("on");
+      active = i;
+    }
+    if (Date.now() < freeUntil) return;
+    freeUntil = 0;
+    const p = timed[Math.max(i, 0)].p;
+    box.scrollTo({ top: p.offsetTop - box.clientHeight * 0.4 + p.offsetHeight / 2,
+                   behavior: calm.matches ? "auto" : "smooth" });
+  }
+  const hold = () => { freeUntil = Date.now() + 4000; };
+  box.addEventListener("wheel", hold, { passive: true });
+  box.addEventListener("touchmove", hold, { passive: true });
+  const loop = () => { follow(); if (!au.paused) requestAnimationFrame(loop); };
+
+  // --- comandi ---
+  let dragging = false;
+  function show(t) {
+    const pct = au.duration ? Math.min(100, t / au.duration * 100) + "%" : "0%";
+    $("fill").style.width = $("knob").style.left = pct;
+    $("cur").textContent = fmt(t);
+    bar.setAttribute("aria-valuenow", Math.floor(t));
+    bar.setAttribute("aria-valuetext", fmt(t));
+  }
+  function seek(t) {
+    if (!isFinite(au.duration)) return;
+    au.currentTime = Math.max(0, Math.min(t, au.duration));
+    show(au.currentTime);
+  }
+  const at = e => {
+    const r = bar.getBoundingClientRect();
+    return Math.max(0, Math.min(1, (e.clientX - r.left) / r.width)) * au.duration;
+  };
+  bar.onpointerdown = e => {
+    if (!isFinite(au.duration) || e.button) return;
+    dragging = true; bar.setPointerCapture(e.pointerId); bar.classList.add("drag"); show(at(e));
+  };
+  bar.onpointermove = e => { if (dragging) show(at(e)); };
+  const drop = e => {
+    if (!dragging) return;
+    dragging = false; bar.classList.remove("drag");
+    if (e.type === "pointerup") { freeUntil = 0; seek(at(e)); } else show(au.currentTime);
+  };
+  bar.onpointerup = bar.onpointercancel = drop;
+  bar.onkeydown = e => {
+    const d = { ArrowLeft: -5, ArrowDown: -5, ArrowRight: 5, ArrowUp: 5 }[e.key];
+    if (d) { e.preventDefault(); seek(au.currentTime + d); }
+  };
+
   const sync = () => {
     ico.innerHTML = au.paused ? PLAY : PAUSE;
     btn.setAttribute("aria-label", au.paused ? "Riproduci" : "Pausa");
+    if (!au.paused) requestAnimationFrame(loop);
   };
   btn.onclick = () => au.paused ? au.play() : au.pause();
   au.onplay = au.onpause = au.onended = sync;
-  au.onloadedmetadata = () => document.getElementById("dur").textContent = fmt(au.duration);
-  au.ontimeupdate = () => {
-    document.getElementById("cur").textContent = fmt(au.currentTime);
-    if (au.duration) fill.style.width = (au.currentTime / au.duration * 100) + "%";
-  };
-  bar.onclick = e => {
-    if (!au.duration) return;
-    const r = bar.getBoundingClientRect();
-    au.currentTime = (e.clientX - r.left) / r.width * au.duration;
-  };
+  const ready = () => { $("dur").textContent = fmt(au.duration); bar.setAttribute("aria-valuemax", Math.floor(au.duration) || 0); };
+  au.onloadedmetadata = au.ondurationchange = ready;
+  au.ontimeupdate = () => { if (!dragging) show(au.currentTime); };
+  au.onseeked = () => follow(true);
+
+  // Titolo e barra anche nella schermata di blocco del telefono
+  if ("mediaSession" in navigator) {
+    if (window.MediaMetadata) navigator.mediaSession.metadata =
+      new MediaMetadata({ title: document.querySelector("h1").textContent, artist: document.querySelector(".site").textContent });
+    try { navigator.mediaSession.setActionHandler("seekto", d => seek(d.seekTime)); } catch (_) {}
+  }
+
+  if (au.readyState) ready();
+  follow(true);
   // Tenta l'avvio automatico; se il browser lo blocca resta il pulsante Play.
   au.play().catch(() => {});
 </script>
@@ -540,6 +723,104 @@ DASHBOARD = """<!DOCTYPE html>
 </html>
 """
 
+EDITOR = r"""<!DOCTYPE html>
+<html lang="it">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<meta name="robots" content="noindex">
+<title>Testo · {{title}}</title>
+<style>""" + BASE_CSS + r"""
+  .wrap { max-width: 720px; margin: 0 auto; padding: 20px 16px 40px; }
+  h1 { font-size: 20px; margin: 14px 0; }
+  .top { position: sticky; top: 0; background: #0f172a; padding: 8px 0; }
+  audio { width: 100%; height: 40px; }
+  .actions { display: flex; flex-wrap: wrap; gap: 8px; margin-top: 10px; }
+  textarea { width: 100%; height: 60vh; padding: 12px; border-radius: 8px; border: 1px solid #334155; resize: vertical;
+             background: #0b1222; color: #e2e8f0; font: 15px/1.6 ui-monospace, Consolas, monospace; }
+  .hint { font-size: 13px; color: #94a3b8; line-height: 1.5; }
+  .msg { font-size: 14px; min-height: 1.4em; margin: 8px 0; }
+  .msg.err { color: #f87171; }
+</style>
+</head>
+<body>
+<div class="wrap">
+  <a href="/gestione">← Torna agli audio</a>
+  <h1>Testo di “{{title}}”</h1>
+  <div class="top">
+    <audio id="au" controls preload="metadata" src="/a/{{q}}{{ext}}"></audio>
+    <div class="actions">
+      <button class="btn" id="mark" title="Ctrl+Invio">Segna tempo sulla riga</button>
+      <button class="btn" id="listen">Ascolta dalla riga</button>
+      <button class="btn" id="load">Carica file…</button>
+      <button class="btn primary" id="save">Salva</button>
+      <input type="file" id="file" accept=".lrc,.srt,.txt" hidden>
+    </div>
+    <p class="msg" id="msg"></p>
+  </div>
+  <textarea id="txt" spellcheck="false" placeholder="[00:12.50] Prima riga&#10;[00:16.20] Seconda riga">
+{{text}}</textarea>
+  <p class="hint">Una riga per verso; <b>[minuti:secondi]</b> è il momento in cui il verso inizia. Per sincronizzare:
+    metti il cursore sulla prima riga, avvia l'audio e premi <b>Segna tempo</b> (o Ctrl+Invio) all'inizio di ogni verso:
+    il cursore passa da solo alla riga dopo. Una riga con il solo tempo indica una parte strumentale (♪).
+    Si possono caricare file .lrc, .srt o .txt. Testo vuoto = il player torna senza testo.</p>
+</div>
+<script>
+  const $ = id => document.getElementById(id), au = $("au"), txt = $("txt");
+  const TAG = /^\s*(?:\[\d+:\d+(?:[.:]\d+)?\]\s*)+/;
+  let dirty = false;
+  const msg = (t, err) => { $("msg").textContent = t; $("msg").className = "msg" + (err ? " err" : ""); };
+  const stamp = s => {
+    const c = Math.round(s * 100), p = n => String(n).padStart(2, "0");
+    return "[" + p(Math.floor(c / 6000)) + ":" + p(Math.floor(c / 100) % 60) + "." + p(c % 100) + "]";
+  };
+  const line = () => {
+    const a = txt.value.lastIndexOf("\n", txt.selectionStart - 1) + 1;
+    const b = txt.value.indexOf("\n", a);
+    return [a, b < 0 ? txt.value.length : b];
+  };
+  function mark() {
+    const [a, b] = line();
+    const row = stamp(au.currentTime) + " " + txt.value.slice(a, b).replace(TAG, "");
+    txt.setRangeText(row, a, b, "end");
+    let next = a + row.length;
+    while (txt.value[next] === "\n") next++;      // salta le righe vuote
+    if (next >= txt.value.length) next = a + row.length;
+    txt.setSelectionRange(next, next);
+    txt.focus(); dirty = true;
+  }
+  $("mark").onclick = mark;
+  txt.onkeydown = e => { if (e.ctrlKey && e.key === "Enter") { e.preventDefault(); mark(); } };
+  txt.oninput = () => { dirty = true; };
+  $("listen").onclick = () => {
+    const [a, b] = line(), m = /\[(\d+):(\d+(?:\.\d+)?)/.exec(txt.value.slice(a, b));
+    if (!m) return msg("Questa riga non ha ancora un tempo", true);
+    msg(""); au.currentTime = m[1] * 60 + +m[2]; au.play();
+  };
+  $("load").onclick = () => $("file").click();
+  $("file").onchange = async () => {
+    const f = $("file").files[0];
+    if (!f) return;
+    txt.value = await f.text(); $("file").value = ""; dirty = true;
+    msg("File caricato: controlla e premi Salva");
+  };
+  $("save").onclick = async () => {
+    $("save").disabled = true;
+    try {
+      const r = await fetch("/gestione/testo?name={{q}}", { method: "POST", body: txt.value,
+        headers: { "X-Requested-With": "fetch", "Content-Type": "text/plain" } });
+      const d = await r.json().catch(() => ({}));
+      if (r.ok) { txt.value = d.text; dirty = false; msg("Salvato ✓"); }
+      else msg(d.error || "Errore " + r.status, true);
+    } catch (_) { msg("Il server non risponde. Riprova: il testo è ancora qui.", true); }
+    $("save").disabled = false;
+  };
+  window.addEventListener("beforeunload", e => { if (dirty) e.preventDefault(); });
+</script>
+</body>
+</html>
+"""
+
 ITEM = """
 <li class="card item">
   <img class="qr" src="/gestione/qr/{{q}}.svg" alt="QR code di {{title}}">
@@ -552,6 +833,7 @@ ITEM = """
       <a class="btn" href="/gestione/stampa/{{q}}" target="_blank">Stampa QR</a>
       <a class="btn" href="/gestione/qr/{{q}}.svg" download="qr-{{name}}.svg">Scarica QR</a>
       <button class="btn" data-ren="{{name}}" data-title="{{title}}">Modifica titolo</button>
+      <a class="btn" href="/gestione/testo/{{q}}">{{lyr}}</a>
       <button class="btn" data-copy="{{url}}">Copia link</button>
       <button class="btn danger" data-del="{{name}}">Elimina</button>
     </div>
@@ -663,6 +945,8 @@ class Handler(BaseHTTPRequestHandler):
                 return self._qr(path[len("/gestione/qr/"):-4], head)
             if path.startswith("/gestione/stampa/"):
                 return self._print(path[len("/gestione/stampa/"):].strip("/"), head)
+            if path.startswith("/gestione/testo/"):
+                return self._lyrics_page(path[len("/gestione/testo/"):].strip("/"), head)
         elif method == "POST":
             if path == "/gestione/accesso":
                 return self._login()
@@ -674,6 +958,8 @@ class Handler(BaseHTTPRequestHandler):
                 return self._upload_check()
             if path == "/gestione/titolo":
                 return self._rename()
+            if path == "/gestione/testo":
+                return self._lyrics_save()
         elif method == "PUT" and path == "/gestione/carica":
             return self._upload()
 
@@ -685,7 +971,8 @@ class Handler(BaseHTTPRequestHandler):
         if not found:
             return self._send(HTTPStatus.NOT_FOUND, NOT_FOUND, "text/html", head)
         body = render(PLAYER, title=html.escape(get_title(name)), site=html.escape(SITE_NAME),
-                      src="../a/" + quote(name) + found[1])
+                      src="../a/" + quote(name) + found[1],
+                      lyrics=json.dumps(parse_lyrics(load_lyrics(name)), ensure_ascii=False).replace("<", "\\u003c"))
         self._send(HTTPStatus.OK, body, "text/html", head, cache="no-cache")
 
     def _audio(self, name, head):
@@ -816,7 +1103,7 @@ class Handler(BaseHTTPRequestHandler):
             rows.append(render(
                 ITEM, q=quote(name), name=html.escape(name), title=html.escape(get_title(name, titles)),
                 url=html.escape(base + "/p/" + quote(name)), size=fmt_size(size), ext=ext,
-                fmt=ext[1:].upper(),
+                fmt=ext[1:].upper(), lyr="Testo ✓" if os.path.isfile(lyrics_path(name)) else "Aggiungi testo",
                 date=time.strftime("%d/%m/%Y %H:%M", time.localtime(mtime))))
         body = render(
             DASHBOARD, site=html.escape(SITE_NAME), public=html.escape(base),
@@ -843,6 +1130,37 @@ class Handler(BaseHTTPRequestHandler):
         body = render(PRINT, q=quote(name), title=html.escape(get_title(name)),
                       site=html.escape(SITE_NAME), url=html.escape(self._public_base() + "/p/" + quote(name)))
         self._send(HTTPStatus.OK, body, "text/html", head)
+
+    def _lyrics_page(self, name, head):
+        if not self._authed():
+            return self._redirect("/gestione/accesso")
+        found = audio_file(name)
+        if not found:
+            return self._send(HTTPStatus.NOT_FOUND, NOT_FOUND, "text/html", head)
+        body = render(EDITOR, q=quote(name), ext=found[1], title=html.escape(get_title(name)),
+                      text=html.escape(load_lyrics(name)))
+        self._send(HTTPStatus.OK, body, "text/html", head)
+
+    def _lyrics_save(self):
+        # Oltre il limite _read_body restituirebbe un corpo vuoto, che qui cancellerebbe il testo
+        try:
+            too_big = int(self.headers.get("Content-Length", "")) > MAX_LYRICS
+        except ValueError:
+            too_big = True
+        body = self._read_body(MAX_LYRICS)
+        if not self._guard():
+            return
+        if too_big:
+            return self._json(HTTPStatus.REQUEST_ENTITY_TOO_LARGE, {"error": "Testo troppo lungo"})
+        name = parse_qs(urlsplit(self.path).query).get("name", [""])[0]
+        if not audio_file(name):
+            return self._json(HTTPStatus.NOT_FOUND, {"error": "Non trovato"})
+        try:
+            text = save_lyrics(name, body.decode("utf-8", "replace"))
+        except OSError as e:
+            return self._json(HTTPStatus.INTERNAL_SERVER_ERROR, {"error": "Errore di scrittura: %s" % e.strerror})
+        self.log_message("testo %s (%d righe)", name, len(parse_lyrics(text)))
+        self._json(HTTPStatus.OK, {"ok": True, "text": text})
 
     def _check_upload(self, raw_name, raw_size):
         """Verifiche comuni a controllo preliminare e caricamento: (nome, errore)."""
@@ -950,6 +1268,7 @@ class Handler(BaseHTTPRequestHandler):
             return self._json(HTTPStatus.NOT_FOUND, {"error": "Non trovato"})
         os.remove(found[0])
         set_title(name, "")
+        save_lyrics(name, "")
         self.log_message("delete %s", name)
         self._json(HTTPStatus.OK, {"ok": True})
 
